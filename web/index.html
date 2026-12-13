@@ -53,10 +53,10 @@ svg,img{display:block;flex:none}
 .col{display:flex;flex-direction:column}
 
 .backdrop{position:fixed;inset:0;z-index:30;background:#0000008c}
-.sidebar{position:fixed;inset:0 auto 0 0;z-index:40;display:flex;width:272px;flex:none;flex-direction:column;border-right-width:1px;background:var(--bg);transform:translateX(-100%);transition:transform .2s cubic-bezier(.4,0,.2,1)}
+.sidebar{position:fixed;inset:0 auto 0 0;z-index:40;display:flex;width:308px;flex:none;flex-direction:column;border-right-width:1px;background:var(--bg);transform:translateX(-100%);transition:transform .2s cubic-bezier(.4,0,.2,1)}
 .sidebar.open{transform:none}
 .sb-head,.topbar{display:flex;height:48px;flex:none;align-items:center;justify-content:space-between;border-bottom-width:1px}
-.sb-head{padding:0 14px}.sb-new{padding:12px 12px 8px}.sb-foot{flex:none;border-top-width:1px;padding:10px;max-height:calc(100dvh - 160px);overflow-y:auto}
+.sb-head{padding:0 14px}.sb-new{padding:12px 12px 8px}.sb-foot{flex:none;border-top-width:1px;padding:10px;max-height:calc(100dvh - 160px);overflow-y:auto;overflow-x:hidden}
 .sb-sessions{display:flex;flex:1;min-height:0;flex-direction:column;overflow:hidden}
 .sb-sessions-hdr{display:flex;align-items:center;justify-content:space-between;padding:8px 16px 4px}
 .sb-list{flex:1;overflow-y:auto;padding:0 8px 12px}
@@ -78,11 +78,11 @@ svg,img{display:block;flex:none}
 .hw-unit{margin-left:5px;font-size:11px;font-weight:500;color:var(--text-faint)}
 .hw-spark-wrap{width:100%;height:46px;margin:8px 0}
 .hw-spark{display:block;width:100%;height:100%;overflow:visible}
-.hw-meta{display:flex;align-items:baseline;justify-content:space-between;gap:4px;font-size:10px}
+.hw-meta{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:3px 6px;font-size:10px}
 .hw-stat{display:inline-flex;align-items:baseline;gap:3px;white-space:nowrap}
 .hw-stat-v{color:var(--text);font-weight:500}
 .hw-bars{display:flex;flex-direction:column;gap:6px}
-.hw-bar-row{display:grid;grid-template-columns:36px minmax(0,1fr) 78px;align-items:center;gap:6px;font-size:10.5px}
+.hw-bar-row{display:grid;grid-template-columns:40px minmax(0,1fr) auto;align-items:center;gap:6px;font-size:10.5px}
 .hw-track{height:5px;width:100%;overflow:hidden;border-radius:9999px;background:var(--raised)}
 .hw-fill{height:100%;width:0%;border-radius:9999px;background:var(--text);transition:width .25s cubic-bezier(.22,1,.36,1)}
 .hw-bar-val{text-align:right;color:var(--text-muted);white-space:nowrap}
@@ -741,21 +741,22 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     $('param-temp').value = hasTemp ? String(cfg.temperature) : String(defTemp);
     txt('param-temp-val', hasTemp ? Number(cfg.temperature).toFixed(2) : `default (${defTemp.toFixed(2)})`);
     $('param-temp-clear').classList.toggle('hidden', !hasTemp);
-    $('param-max').value = cfg.maxTokens ?? '';
-    $('param-top-p').value = cfg.topP ?? '';
+    const setField = (id, v) => { const el = $(id); if (document.activeElement !== el) el.value = v; };
+    setField('param-max', cfg.maxTokens ?? '');
+    setField('param-top-p', cfg.topP ?? '');
     $('param-top-p').placeholder = sd.top_p != null ? String(sd.top_p) : 'default';
-    $('param-top-k').value = cfg.topK ?? '';
+    setField('param-top-k', cfg.topK ?? '');
     $('param-top-k').placeholder = sd.top_k != null ? String(sd.top_k) : 'off';
-    $('param-min-p').value = cfg.minP ?? '';
+    setField('param-min-p', cfg.minP ?? '');
     $('param-min-p').placeholder = sd.min_p != null ? String(sd.min_p) : '0';
-    $('param-pres-pen').value = cfg.presencePenalty ?? '';
+    setField('param-pres-pen', cfg.presencePenalty ?? '');
     $('param-pres-pen').placeholder = sd.presence_penalty != null ? String(sd.presence_penalty) : '0';
-    $('param-freq-pen').value = cfg.frequencyPenalty ?? '';
+    setField('param-freq-pen', cfg.frequencyPenalty ?? '');
     $('param-freq-pen').placeholder = sd.frequency_penalty != null ? String(sd.frequency_penalty) : '0';
-    $('param-rep-pen').value = cfg.repeatPenalty ?? '';
+    setField('param-rep-pen', cfg.repeatPenalty ?? '');
     $('param-rep-pen').placeholder = sd.repeat_penalty != null ? String(sd.repeat_penalty) : '1';
-    $('param-seed').value = cfg.seed ?? '';
-    $('param-system').value = cfg.systemPrompt || '';
+    setField('param-seed', cfg.seed ?? '');
+    setField('param-system', cfg.systemPrompt || '');
     $('params-dot').classList.toggle('hidden', !(hasTemp || cfg.topP != null || cfg.topK != null || cfg.minP != null || cfg.presencePenalty != null || cfg.frequencyPenalty != null || cfg.repeatPenalty != null || cfg.seed != null || cfg.maxTokens != null || cfg.systemPrompt?.trim()));
   }
 
@@ -1323,6 +1324,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   on('param-freq-pen', 'input', () => { const raw = $('param-freq-pen').value.trim(); const v = parseFloat(raw); cfg.frequencyPenalty = raw !== '' && v >= -2 && v <= 2 ? v : null; saveCfg(); });
   on('param-rep-pen', 'input', () => { const raw = $('param-rep-pen').value.trim(); const v = parseFloat(raw); cfg.repeatPenalty = raw !== '' && v > 0 ? v : null; saveCfg(); });
   on('param-seed', 'input', () => { const raw = $('param-seed').value.trim(); const v = parseInt(raw, 10); cfg.seed = raw !== '' && Number.isInteger(v) ? v : null; saveCfg(); });
+  ['param-max', 'param-top-p', 'param-top-k', 'param-min-p', 'param-pres-pen', 'param-freq-pen', 'param-rep-pen', 'param-seed'].forEach((id) => on(id, 'blur', syncSettings));
   on('param-system', 'input', () => { cfg.systemPrompt = $('param-system').value; saveCfg(); });
   on('effort-select', 'change', () => { cfg.effort = $('effort-select').value; saveCfg(); });
   on('image-input', 'change', () => { addImages($('image-input').files); $('image-input').value = ''; });
