@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "core/bump.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "models/common/weight_helpers.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
@@ -28,6 +29,14 @@ namespace {
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
 constexpr std::size_t k_max_ple_ring_bytes = std::size_t{24} << 20;
 constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
+
+std::size_t kv_grow_headroom_bytes() noexcept {
+    static const std::size_t bytes = []() noexcept -> std::size_t {
+        const int mb = env::integer_or("SEPPIA_KV_GROW_HEADROOM_MB", 256);
+        return static_cast<std::size_t>(std::max(mb, 256)) << 20;
+    }();
+    return bytes;
+}
 constexpr double k_mib_bytes = 1048576.0;
 
 struct KvLayoutBytes {
@@ -993,9 +1002,10 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        while (free_bytes < need_bytes + k_kv_grow_headroom_bytes &&
+        const std::size_t headroom = kv_grow_headroom_bytes();
+        while (free_bytes < need_bytes + headroom &&
                weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-            const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - free_bytes;
+            const std::size_t deficit = (need_bytes + headroom) - free_bytes;
             const int drop = std::max(
                 1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
             const int next_slots = std::max(weights_->moe_cache_floor_slots,
@@ -1051,8 +1061,8 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    const std::size_t avail =
-        free_bytes > k_kv_grow_headroom_bytes ? free_bytes - k_kv_grow_headroom_bytes : 0;
+    const std::size_t headroom = kv_grow_headroom_bytes();
+    const std::size_t avail = free_bytes > headroom ? free_bytes - headroom : 0;
     int next_slots = weights_->moe_cache_max_slots;
     while (next_slots > weights_->moe_cache_live_slots) {
         std::size_t regrow_bytes = 0;
@@ -1167,7 +1177,7 @@ void Qwen4Runtime::reset_state() {
             std::size_t free_bytes = 0;
             std::size_t total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            low_free_vram = free_bytes < (k_kv_grow_headroom_bytes * 2);
+            low_free_vram = free_bytes < (kv_grow_headroom_bytes() + k_kv_grow_headroom_bytes);
         }
         if (need_moe_reclaim || low_free_vram) {
             set_kv_mapped_tokens(state_->init_mapped_ctx);
