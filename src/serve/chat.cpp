@@ -338,6 +338,7 @@ ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions op
           thinking_max_tokens_(options.thinking_max_tokens),
           thinking_answer_reserve_tokens_(options.thinking_answer_reserve_tokens),
           thinking_loop_ngram_tokens_(options.thinking_loop_ngram_tokens),
+          default_system_prompt_(std::move(options.default_system_prompt)),
           thinking_close_note_(std::move(options.thinking_close_note)),
           thinking_loop_note_(std::move(options.thinking_loop_note)), zdr_(options.zdr),
           cache_isolation_(options.cache_isolation),
@@ -625,6 +626,7 @@ void ChatService::handle_count_tokens(
                 .default_effort = default_effort_,
                 .cancel = CancelToken{cancel_reason.get()},
                 .image_cache = zdr_ ? nullptr : &image_cache_,
+                .default_system_prompt = default_system_prompt_,
             };
             const ChatRequest parsed = parse_request(
                 chat_body, acq.lease->fmt, acq.lease->max_model_len, acq.lease->sampling_defaults,
@@ -786,6 +788,7 @@ bool ChatService::parse_protocol_request(
             .default_effort = default_effort_,
             .cancel = cancel,
             .image_cache = zdr_ ? nullptr : &image_cache_,
+            .default_system_prompt = default_system_prompt_,
         };
         parsed = parse_request(chat_body, lease->fmt, lease->max_model_len, lease->sampling_defaults,
                                img_opts, opts);

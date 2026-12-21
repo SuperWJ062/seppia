@@ -217,6 +217,7 @@ struct ServeFlags {
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string api_key_file;
+    std::string default_system_prompt_file;
     std::string admin_api_key;
     std::string admin_api_key_file;
     std::string lora_dir;

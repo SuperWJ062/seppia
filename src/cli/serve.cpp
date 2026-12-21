@@ -89,6 +89,22 @@ int serve(int argc, char** argv) {
 
     const std::string& api_key = env_cfg.api_key;
     const std::string& admin_api_key = env_cfg.admin_api_key;
+    std::string default_system_prompt;
+    if (ap.given("--default-system-prompt-file")) {
+        try {
+            default_system_prompt = os::read_text(f.default_system_prompt_file);
+        } catch (const std::exception& e) {
+            std::cerr << "seppia serve: error: cannot read --default-system-prompt-file: " << e.what() << "\n";
+            return 2;
+        }
+        if (default_system_prompt.size() >= 3 &&
+            static_cast<unsigned char>(default_system_prompt[0]) == 0xEF &&
+            static_cast<unsigned char>(default_system_prompt[1]) == 0xBB &&
+            static_cast<unsigned char>(default_system_prompt[2]) == 0xBF) {
+            default_system_prompt.erase(0, 3);
+        }
+        default_system_prompt = std::string{parse::trim_ascii(default_system_prompt)};
+    }
     if (f.admin_port > 0 && !serve::is_loopback_host(f.admin_host) && admin_api_key.empty() &&
         !f.unsafe_admin_no_auth) {
         std::cerr << "seppia serve: error: refusing to bind --admin-host " << f.admin_host
@@ -217,6 +233,7 @@ int serve(int argc, char** argv) {
         srv_opts.thinking_close_note = f.thinking_close_note;
         srv_opts.thinking_loop_note = f.thinking_loop_note;
         srv_opts.api_key = api_key;
+        srv_opts.default_system_prompt = default_system_prompt;
         srv_opts.admin_api_key = admin_api_key;
         srv_opts.cache_isolation = base_options.cache_isolation;
         const std::string cors_trimmed(parse::trim_ascii(f.cors_origin));
@@ -313,6 +330,11 @@ int serve(int argc, char** argv) {
             log::info("sampling defaults (" + std::string(sampling::label(model_sampling.origin)) +
                       (cli_sampling ? " + CLI flags" : "") + "): " +
                       sampling::describe(srv_opts.sampling));
+        }
+        if (!srv_opts.default_system_prompt.empty()) {
+            log::info("default system prompt (fallback only, " +
+                      std::to_string(srv_opts.default_system_prompt.size()) + " bytes): " +
+                      f.default_system_prompt_file);
         }
 
         bool listened = true;

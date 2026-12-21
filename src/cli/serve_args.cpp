@@ -169,6 +169,9 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
               &f.api_key_file);
     ap.exclusive({"--api-key", "--api-key-file"});
+    ap.option("--default-system-prompt-file", "PATH",
+              "fallback system prompt file used only when a request has no system message",
+              &f.default_system_prompt_file);
     add_admin_and_obs_flags(ap, f);
     ap.option("--model", "ID=PATH[:cards=0]", "repeatable multi-model catalog entry", &f.models);
     ap.option("--models-config", "JSON", "JSON catalog file describing multiple models", &f.models_config);

@@ -90,6 +90,7 @@ struct ParseOptions {
     std::string_view default_effort{};
     CancelToken cancel{};
     ImageCache* image_cache = nullptr;
+    std::string_view default_system_prompt{};
 };
 
 void validate_chat_body_cheap(const Json& body, bool structured_outputs);

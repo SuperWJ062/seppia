@@ -893,6 +893,30 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         render_messages = &trimmed_messages;
     }
 
+    Json default_sys_messages;
+    if (!options.default_system_prompt.empty() && render_messages->is_array() && !render_messages->empty()) {
+        bool has_system = false;
+        for (const Json& msg : *render_messages) {
+            if (msg.is_object()) {
+                const auto role_it = msg.find("role");
+                if (role_it != msg.end() && role_it->is_string()) {
+                    const std::string& role = role_it->get_ref<const std::string&>();
+                    if (role == "system" || role == "developer") {
+                        has_system = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!has_system) {
+            default_sys_messages = Json::array();
+            default_sys_messages.push_back(
+                Json{{"role", "system"}, {"content", std::string(options.default_system_prompt)}});
+            for (const Json& msg : *render_messages) default_sys_messages.push_back(msg);
+            render_messages = &default_sys_messages;
+        }
+    }
+
     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
     ChatRequest req;
     req.cache_prompt = parse_bool_field(body, "cache_prompt").value_or(true);

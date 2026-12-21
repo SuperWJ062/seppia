@@ -47,6 +47,7 @@ struct ServerOptions {
     std::string thinking_close_note{text::k_default_thinking_close_note};
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
+    std::string default_system_prompt;
     std::string admin_api_key;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     std::string cors_origin = "*";
@@ -160,6 +161,7 @@ class ChatService {
     const int thinking_max_tokens_;
     const int thinking_answer_reserve_tokens_;
     const int thinking_loop_ngram_tokens_;
+    const std::string default_system_prompt_;
     const std::string thinking_close_note_;
     const std::string thinking_loop_note_;
     const bool zdr_;
