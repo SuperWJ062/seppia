@@ -108,9 +108,15 @@ std::optional<model::Nvfp4DenseNames> detect_nvfp4_module(const checkpoint::Bund
 }
 
 void check_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want) {
-    SEPPIA_CHECK(info.shape.size() == want.size(),
-                 "dflash2: tensor rank mismatch for " + info.name);
     const bool reversed = (info.source_container == weights::Container::gguf);
+    std::size_t eff_rank = info.shape.size();
+    if (reversed) {
+        while (eff_rank > want.size() && info.shape[eff_rank - 1u] == 1) {
+            --eff_rank;
+        }
+    }
+    SEPPIA_CHECK(eff_rank == want.size(),
+                 "dflash2: tensor rank mismatch for " + info.name);
     const std::size_t rank = want.size();
     std::size_t idx = 0;
     for (int64_t d : want) {
@@ -210,6 +216,41 @@ void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::Dens
 
 void read_f32_as_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
                            uint16_t* dst, std::size_t expect_elems) {
+    if (t.storage == weights::Storage::q4_0 || t.storage == weights::Storage::q8_0) {
+        SEPPIA_CHECK((expect_elems % 32u) == 0, "dflash2: quantized tensor elem count not multiple of 32");
+        const std::size_t n_blks = expect_elems / 32u;
+        const std::size_t blk_bytes = (t.storage == weights::Storage::q4_0) ? 18u : 34u;
+        SEPPIA_CHECK(t.bytes == n_blks * blk_bytes, "dflash2: quantized tensor byte size mismatch");
+        std::vector<uint8_t> raw(t.bytes);
+        bundle.read_bytes(t.name, raw.data(), raw.size());
+        if (t.storage == weights::Storage::q4_0) {
+            for (std::size_t b = 0; b < n_blks; ++b) {
+                const uint8_t* p = raw.data() + b * 18u;
+                uint16_t d_bits = 0;
+                std::memcpy(&d_bits, p, sizeof(uint16_t));
+                const float d = f16_to_f32(d_bits);
+                uint16_t* out = dst + b * 32u;
+                const uint8_t* qs = p + 2u;
+                for (int j = 0; j < 16; ++j) {
+                    out[j] = f32_to_bf16(d * static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8));
+                    out[j + 16] = f32_to_bf16(d * static_cast<float>(static_cast<int>(qs[j] >> 4) - 8));
+                }
+            }
+        } else {
+            for (std::size_t b = 0; b < n_blks; ++b) {
+                const uint8_t* p = raw.data() + b * 34u;
+                uint16_t d_bits = 0;
+                std::memcpy(&d_bits, p, sizeof(uint16_t));
+                const float d = f16_to_f32(d_bits);
+                uint16_t* out = dst + b * 32u;
+                const auto* qs = reinterpret_cast<const int8_t*>(p + 2u);
+                for (int j = 0; j < 32; ++j) {
+                    out[j] = f32_to_bf16(d * static_cast<float>(qs[j]));
+                }
+            }
+        }
+        return;
+    }
     const std::vector<float> vals = bundle.read_f32(t.name);
     SEPPIA_CHECK(vals.size() == expect_elems, "dflash2: float element count mismatch");
     for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
