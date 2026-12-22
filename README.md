@@ -19,6 +19,8 @@ One of the fastest LLM inference engines in the world — bare-metal C++20 &amp;
   <img alt="Anthropic account ban email" src="docs/assets/anthropic-ban.jpeg" width="300">
 </p>
 
+[🚨 WHY SEPPIA EXISTS 🚨](https://github.com/sfumato-ai/seppia/issues/509)
+
 `seppia` is a single-binary C++20/CUDA LLM inference engine — no Python, no PyTorch, no external runtime stack, verified at `0` register spills and `0.00 MiB` VRAM leak. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
 - **Supported Model Families:**
