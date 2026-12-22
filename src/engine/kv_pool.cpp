@@ -1490,4 +1490,16 @@ int32_t KvPool::page_refcount(int32_t page_id) const {
     return pages_[static_cast<std::size_t>(page_id)].refcount;
 }
 
+int KvPool::count_unpinned_pages(std::span<const int32_t> page_ids) const {
+    std::lock_guard lock(mu_);
+    int unpinned = 0;
+    for (int32_t page_id : page_ids) {
+        if (page_id >= 0 && page_id < mapped_pages_) {
+            const PageSlot& ps = pages_[static_cast<std::size_t>(page_id)];
+            if (!ps.is_in_free_heap && ps.refcount == 0) ++unpinned;
+        }
+    }
+    return unpinned;
+}
+
 }  // namespace seppia

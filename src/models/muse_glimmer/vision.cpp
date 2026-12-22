@@ -8,6 +8,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "kernels/norm/norm.h"
+#include "models/common/footprint.h"
 #include "models/common/weight_layout.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/names.h"
@@ -461,35 +462,13 @@ void load_patch_weight_still(const checkpoint::Bundle& b, int hidden, int patch_
 }  // namespace
 
 bool has_vision_weights(const std::filesystem::path& path) {
-    if (path.empty()) return false;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return false;
-    try {
-        const checkpoint::Bundle bundle(path);
-        for (const std::string_view name : bundle.names()) {
-            if (is_vision_key(name)) return true;
-        }
-    } catch (...) {
-    }
-    return false;
+    return models::bundle_has_vision_tensors(path, &is_vision_key);
 }
 
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
     if (model_path.empty()) return std::nullopt;
     if (has_vision_weights(model_path)) return model_path;
-    const std::filesystem::path dir =
-        std::filesystem::is_directory(model_path) ? model_path : model_path.parent_path();
-    std::error_code ec;
-    if (!std::filesystem::is_directory(dir, ec) || ec) return std::nullopt;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec) || ec) continue;
-        const std::string fname = os::path_utf8(entry.path().filename());
-        if (fname.find("mmproj") != std::string::npos && entry.path().extension() == ".gguf") {
-            if (has_vision_weights(entry.path())) return entry.path();
-        }
-    }
-    return std::nullopt;
+    return models::find_mmproj_gguf(model_path, &is_vision_key);
 }
 
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConfig& cfg,

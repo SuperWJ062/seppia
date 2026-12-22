@@ -321,12 +321,17 @@ bool try_pinned_algo(cublasLtHandle_t h, const Descs& d, cublasComputeType_t com
            res.workspaceSize <= ws_bytes;
 }
 
-bool qualifies_for_pinned(const Gemm& g) noexcept {
+bool qualifies_for_pinned(const Gemm& g, int64_t ldw, int64_t ldx, int64_t ldy) noexcept {
     if (!g.trans_w || g.gemm_path != gpu::PrefillGemmPath::pinned_algo || g.k < k_pinned_min_k) {
         return false;
     }
     if (g.ab_type == CUDA_R_8F_E4M3) return g.m >= 128 && g.n >= 256;
-    if (g.ab_type == CUDA_R_16BF && g.cd_type != CUDA_R_16BF) return false;
+    if (g.ab_type == CUDA_R_16BF) {
+        if (g.cd_type != CUDA_R_16BF) return false;
+        if (((g.n | g.k | ldw | ldx | ldy) & 7) != 0) return false;
+    } else if (g.ab_type == CUDA_R_8I) {
+        if (((g.k | ldw | ldx) & 15) != 0 || ((g.n | ldy) & 3) != 0) return false;
+    }
     return g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 128) > static_cast<int64_t>(g.sms / 2);
 }
 
@@ -447,7 +452,35 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t 
         return st == CUBLAS_STATUS_SUCCESS && found > 0;
     };
     if (g.ab_type == CUDA_R_16BF) {
-        set_reduction(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+        set_workspace(0);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
+        constexpr int64_t k_bf16_ref_m = 128;
+        if (g.m != k_bf16_ref_m) {
+            cublasLtMatrixLayout_t ref_x = nullptr;
+            cublasLtMatrixLayout_t ref_y = nullptr;
+            if (cublasLtMatrixLayoutCreate(&ref_x, g.ab_type, g.k, k_bf16_ref_m,
+                                           g.ldx > 0 ? g.ldx : g.k) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&ref_y, g.cd_type, g.n, k_bf16_ref_m,
+                                           g.ldy > 0 ? g.ldy : g.n) == CUBLAS_STATUS_SUCCESS) {
+                cublasLtMatmulHeuristicResult_t ref_pick{};
+                int ref_found = 0;
+                if (cublasLtMatmulAlgoGetHeuristic(lt_handle, d.op, d.w, ref_x, ref_y, ref_y,
+                                                   d.pref, 1, &ref_pick, &ref_found) ==
+                        CUBLAS_STATUS_SUCCESS &&
+                    ref_found > 0) {
+                    cublasLtMatmulHeuristicResult_t chk{};
+                    if (cublasLtMatmulAlgoCheck(lt_handle, d.op, d.w, d.x, d.y, d.y,
+                                                &ref_pick.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                        chk.workspaceSize <= ws_bytes) {
+                        entry.algo = ref_pick.algo;
+                        entry.found = true;
+                    }
+                }
+            }
+            if (ref_y) cublasLtMatrixLayoutDestroy(ref_y);
+            if (ref_x) cublasLtMatrixLayoutDestroy(ref_x);
+            if (entry.found) return entry;
+        }
     }
     entry.found = query_heuristic();
     if (!entry.found && ada_fp8_no_splitk) {
@@ -459,11 +492,10 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t 
                                "Ada FP8 GEMM fell back to split-K cuBLASLt heuristic");
         }
     } else if (!entry.found && g.ab_type == CUDA_R_16BF) {
-        set_workspace(0);
-        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
+        set_workspace(ws_bytes);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
         entry.found = query_heuristic();
         if (!entry.found) {
-            set_workspace(ws_bytes);
             set_reduction(CUBLASLT_REDUCTION_SCHEME_MASK);
             entry.found = query_heuristic();
             if (entry.found) {
@@ -508,7 +540,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     const Int8Pin sm86_pin = (cc == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
     const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
     const bool want_pinned = (g.block_scale == BlockScaleMode::none) && (cc < 120) &&
-                             (qualifies_for_pinned(g) || sm86_pin.valid);
+                             (qualifies_for_pinned(g, ldw, ldx, ldy) || sm86_pin.valid);
     const AlgoKey key{device,
                       g.m,
                       g.n,

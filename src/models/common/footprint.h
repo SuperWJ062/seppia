@@ -2,6 +2,8 @@
 
 #include "core/checkpoint.h"
 #include "core/math.h"
+#include "core/os.h"
+#include "core/parse.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/weight_layout.h"
@@ -145,6 +147,22 @@ inline std::size_t sum_lora_bytes(
     return total;
 }
 
+inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) noexcept {
+    if (ti.shape.size() != 2 || ti.shape[0] <= 0 || ti.shape[1] <= 0) return 0;
+    const auto fmt = model::storage_to_dense(ti.storage);
+    if (!fmt.has_value()) return 0;
+    const weights::FormatSpec sp = weights::dense_spec(*fmt);
+    const std::size_t cols = static_cast<std::size_t>(ti.shape[0]);
+    const std::size_t rows = static_cast<std::size_t>(ti.shape[1]);
+    if (sp.s8tc_tile_bytes == 0 || (cols % 32u) != 0 ||
+        (cols % static_cast<std::size_t>(sp.qk)) != 0) {
+        return 0;
+    }
+    const std::size_t row_tiles = (rows + 15u) / 16u;
+    const std::size_t col_tiles = cols / 32u;
+    return row_tiles * col_tiles * sp.s8tc_tile_bytes;
+}
+
 inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
                                         weights::DenseFormat dense_fmt) noexcept {
     std::size_t b = ti.bytes;
@@ -157,6 +175,8 @@ inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
         b /= 2;
     } else if (is_float && dense_fmt == weights::DenseFormat::int4) {
         b /= 4;
+    } else if (!is_float) {
+        b = std::max(b, s8tc_repacked_bytes(ti));
     }
     return math::align_up(b, std::size_t{256});
 }
@@ -196,6 +216,83 @@ inline bool is_vision_tensor_name(std::string_view name) noexcept {
            name.starts_with("vision_language_adapter.") || name.starts_with("patch_merger.") ||
            name.starts_with("pre_mm_projector_norm.") || name.starts_with("v.") ||
            name.starts_with("mm.");
+}
+
+template <typename Pred = bool (*)(std::string_view) noexcept>
+inline bool bundle_has_vision_tensors(const std::filesystem::path& path,
+                                      Pred pred = &is_vision_tensor_name) noexcept {
+    if (path.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return false;
+    try {
+        const checkpoint::Bundle bundle(path);
+        for (const std::string_view name : bundle.names()) {
+            if (pred(name)) return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+template <typename Pred = bool (*)(std::string_view) noexcept>
+inline std::optional<std::filesystem::path> scan_dir_for_mmproj_gguf(
+    const std::filesystem::path& dir, Pred pred = &is_vision_tensor_name) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (dir.empty() || !fs::is_directory(dir, ec) || ec) return std::nullopt;
+    std::vector<fs::path> matches;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec) || f_ec) continue;
+        const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
+        if (name.find("mmproj") != std::string::npos && name.ends_with(".gguf")) {
+            matches.push_back(it->path());
+        }
+    }
+    auto rank = [](const fs::path& p) {
+        const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
+        if (low.find("bf16") != std::string::npos) return 0;
+        if (low.find("f16") != std::string::npos) return 1;
+        if (low.find("f32") != std::string::npos) return 2;
+        return 3;
+    };
+    std::sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
+        const int ra = rank(a);
+        const int rb = rank(b);
+        return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
+    });
+    for (const auto& cand : matches) {
+        if (bundle_has_vision_tensors(cand, pred)) return cand;
+    }
+    return std::nullopt;
+}
+
+template <typename Pred = bool (*)(std::string_view) noexcept>
+inline std::optional<std::filesystem::path> find_mmproj_gguf(
+    const std::filesystem::path& model_path, Pred pred = &is_vision_tensor_name) {
+    namespace fs = std::filesystem;
+    if (model_path.empty()) return std::nullopt;
+    fs::path resolved = model_path;
+    try {
+        resolved = checkpoint::resolve_model_path(model_path);
+    } catch (...) {
+    }
+    std::error_code ec;
+    fs::path dir = fs::is_directory(resolved, ec) ? resolved : resolved.parent_path();
+    if (dir.empty()) dir = fs::path(".");
+    const fs::path canon = fs::weakly_canonical(dir, ec);
+    if (!ec && !canon.empty()) {
+        dir = canon;
+    } else {
+        ec.clear();
+        const fs::path abs = fs::absolute(dir, ec);
+        if (!ec && !abs.empty()) dir = abs.lexically_normal();
+    }
+    if (auto found = scan_dir_for_mmproj_gguf(dir, pred)) return found;
+    if (dir.has_parent_path() && dir.parent_path() != dir) {
+        if (auto found = scan_dir_for_mmproj_gguf(dir.parent_path(), pred)) return found;
+    }
+    return std::nullopt;
 }
 
 inline bool is_drafter_tensor_name(std::string_view name) noexcept {
@@ -427,7 +524,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
         if (is_head_tensor_name(name)) {
             has_separate_head = true;
             if (!head_storage.has_value()) head_storage = ti->storage;
-            fp.lm_head_bytes += math::align_up(ti->bytes, std::size_t{256});
+            fp.lm_head_bytes +=
+                math::align_up(std::max(ti->bytes, s8tc_repacked_bytes(*ti)), std::size_t{256});
             continue;
         }
         if (cfg.experts > 0 && is_moe_expert_tensor_name(name)) {
@@ -464,7 +562,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
                     const std::size_t fp8_bytes =
                         math::align_up(rows * cols, std::size_t{256}) +
                         math::align_up(rows * sizeof(float), std::size_t{256});
-                    const std::size_t orig_bytes = math::align_up(ti->bytes, std::size_t{256});
+                    const std::size_t orig_bytes =
+                        storage_tensor_bytes(*ti, profile.precision.dense);
                     if (fp8_bytes > orig_bytes) {
                         fp.dense_fp8_repack_delta_bytes += (fp8_bytes - orig_bytes);
                     }
@@ -487,10 +586,17 @@ inline gpu::ModelFootprint probe_standard_footprint(
             use_pruned_unembed);
     }
 
-    if (vision_path.has_value() && !vision_path->empty() && fp.vision_bytes == 0) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(*vision_path, ec) && !ec) {
-            fp.vision_bytes = static_cast<std::size_t>(std::filesystem::file_size(*vision_path, ec));
+    if (fp.vision_bytes == 0) {
+        std::optional<std::filesystem::path> eff_vision = vision_path;
+        if ((!eff_vision.has_value() || eff_vision->empty()) && !model_path.empty()) {
+            eff_vision = find_mmproj_gguf(model_path);
+        }
+        if (eff_vision.has_value() && !eff_vision->empty()) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(*eff_vision, ec) && !ec) {
+                fp.vision_bytes =
+                    static_cast<std::size_t>(std::filesystem::file_size(*eff_vision, ec));
+            }
         }
     }
     if (fp.vision_bytes > 0) {

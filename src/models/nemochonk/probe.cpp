@@ -81,37 +81,6 @@ MtpNormStrategy parse_mtp_norm_strategy(std::string_view s) {
     throw std::invalid_argument("nemochonk: invalid mtp.norm_strategy '" + std::string(s) + "'");
 }
 
-std::optional<std::filesystem::path> scan_dir_for_mmproj(const std::filesystem::path& dir) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (dir.empty() || !fs::is_directory(dir, ec) || ec) return std::nullopt;
-    std::vector<fs::path> matches;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code f_ec;
-        if (!it->is_regular_file(f_ec) || f_ec) continue;
-        const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
-        if (name.find("mmproj") != std::string::npos && name.ends_with(".gguf")) {
-            matches.push_back(it->path());
-        }
-    }
-    auto rank = [](const fs::path& p) {
-        const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
-        if (low.find("bf16") != std::string::npos) return 0;
-        if (low.find("f16") != std::string::npos) return 1;
-        if (low.find("f32") != std::string::npos) return 2;
-        return 3;
-    };
-    std::sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
-        const int ra = rank(a);
-        const int rb = rank(b);
-        return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
-    });
-    for (const auto& cand : matches) {
-        if (has_vision_weights(cand)) return cand;
-    }
-    return std::nullopt;
-}
-
 bool bundle_has_mtp(const std::filesystem::path& path, int trunk_blocks) noexcept {
     if (path.empty()) return false;
     std::error_code ec;
@@ -296,6 +265,14 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                                               cfg.gdn_conv_k, arch.num_householder);
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = std::max<std::size_t>(std::size_t{64} << 20, fp.bytes_per_slot_state * 2u);
+    fp.graph_overhead_bytes = std::max(fp.graph_overhead_bytes, k_graph_reserve_bytes);
+    if (has_mtp && cfg.hidden > 0) {
+        const std::size_t prefill_chunk =
+            static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512));
+        const std::size_t prefill_taps_bytes =
+            prefill_chunk * std::size_t{6} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t);
+        fp.prefill_peak_bytes = vram::sat_add(fp.prefill_peak_bytes, prefill_taps_bytes);
+    }
 
     if (!in.model_path.empty() && cfg.experts > 0) {
         const std::size_t w1_slab =
@@ -689,43 +666,11 @@ void parse_vision_gguf_metadata(const gguf::File& file, VisionConfig& vision) no
 }
 
 bool has_vision_weights(const std::filesystem::path& path) {
-    if (path.empty()) return false;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return false;
-    try {
-        const checkpoint::Bundle bundle(path);
-        for (const std::string_view name : bundle.names()) {
-            if (is_vision_key(name)) return true;
-        }
-    } catch (...) {
-    }
-    return false;
+    return models::bundle_has_vision_tensors(path, &is_vision_key);
 }
 
 std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::path& model_path) {
-    namespace fs = std::filesystem;
-    if (model_path.empty()) return std::nullopt;
-    fs::path resolved = model_path;
-    try {
-        resolved = checkpoint::resolve_model_path(model_path);
-    } catch (...) {
-    }
-    std::error_code ec;
-    fs::path dir = fs::is_directory(resolved, ec) ? resolved : resolved.parent_path();
-    if (dir.empty()) dir = fs::path(".");
-    const fs::path canon = fs::weakly_canonical(dir, ec);
-    if (!ec && !canon.empty()) {
-        dir = canon;
-    } else {
-        ec.clear();
-        const fs::path abs = fs::absolute(dir, ec);
-        if (!ec && !abs.empty()) dir = abs.lexically_normal();
-    }
-    if (auto found = scan_dir_for_mmproj(dir)) return found;
-    if (dir.has_parent_path() && dir.parent_path() != dir) {
-        if (auto found = scan_dir_for_mmproj(dir.parent_path())) return found;
-    }
-    return std::nullopt;
+    return models::find_mmproj_gguf(model_path, &is_vision_key);
 }
 
 ArchConfig load_arch_config(const std::filesystem::path& model_path) {
