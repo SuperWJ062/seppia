@@ -40,8 +40,7 @@ __global__ void __launch_bounds__(256) fp8_rows_kernel(const __nv_bfloat16* __re
     for (int k = lane; k < cols; k += 32) {
         const float x = __bfloat162float(wr[k]);
         q[static_cast<std::size_t>(row) * cols + k] =
-            (s > 0.0f && isfinite(x)) ? __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3)
-                                      : 0;
+            (s > 0.0f && isfinite(x)) ? fp8x::f32_to_e4m3(x / s) : uint8_t{0};
     }
 }
 
@@ -256,7 +255,7 @@ __global__ void __launch_bounds__(256)
 unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict__ row_map,
                           int valid_rows, int cols16, uint4* __restrict__ out) {
     const uint64_t pol = l2::policy<l2::Evict::first>();
-    const int row = static_cast<int>(blockIdx.y);
+    const int row = static_cast<int>(blockIdx.x);
     uint4* dst = out + static_cast<int64_t>(row) * cols16;
     if (row >= valid_rows) {
         for (int c = static_cast<int>(threadIdx.x); c < cols16; c += 256) {
@@ -459,8 +458,7 @@ void launch_unpack_int8(const weights::Dense& w, void* out, int pad_rows, const 
                                            stream>>>(static_cast<const uint4*>(w.data), valid16,
                                                      total16, static_cast<uint4*>(out));
     } else {
-        const dim3 grid(1u, static_cast<unsigned>(pad_rows));
-        unpack_int8_mapped_kernel<ToFp8><<<grid, 256, 0, stream>>>(
+        unpack_int8_mapped_kernel<ToFp8><<<static_cast<unsigned>(pad_rows), 256, 0, stream>>>(
             static_cast<const uint4*>(w.data), w.row_map, w.rows, cols16, static_cast<uint4*>(out));
     }
     CUDA_CHECK(cudaGetLastError());

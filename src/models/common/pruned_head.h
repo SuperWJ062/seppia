@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/capacity.h"
 #include "core/log.h"
 #include "core/memory.h"
 #include "core/perf.h"
@@ -46,7 +47,7 @@ struct PrunedHead {
 
     std::size_t reserve_bytes(const weights::Dense& w, int vocab_rows) const noexcept {
         if (ready || !supports(w)) return 0;
-        return kernels::head::pruned::reserve_bytes(std::min(w.rows, vocab_rows), w.cols);
+        return kernels::head::pruned::reserve_bytes(w, vocab_rows);
     }
 
     static constexpr std::size_t guard_floor_bytes(std::size_t vram_floor_bytes,
@@ -78,34 +79,35 @@ struct PrunedHead {
     bool init(const weights::Dense& w, int vocab_rows, const gpu::Facts& facts, Stream stream,
               std::size_t headroom_bytes, const char* oom_msg, std::size_t vram_floor_bytes = 0) {
         if (ready || !supports(w)) return ready;
-        const int rows = std::min(w.rows, vocab_rows);
+        const auto [rows, idx_bytes, ws_bytes] = kernels::head::pruned::allocation(w, vocab_rows);
         if (rows <= 0) return false;
-        const std::size_t idx_bytes =
-            kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
-        const std::size_t ws_bytes =
-            kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
-        const std::size_t usable_vram = vram::usable_bytes_above_floor(
+        const std::size_t usable_vram = cuda::available_vram_above_floor(
             -1, guard_floor_bytes(vram_floor_bytes, headroom_bytes));
         if (!fits_usable_vram(usable_vram, idx_bytes, ws_bytes)) {
             report_oom(oom_msg);
             return false;
         }
-        cuda::DeviceBuffer next_idx(idx_bytes);
-        cuda::DeviceBuffer next_ws(ws_bytes);
-        const kernels::head::pruned::Index next_index = kernels::head::pruned::bind_index(
-            next_idx.data(), idx_bytes, rows, w.cols, facts.sms,
-            kernels::head::pruned::default_mma_mode(facts.cc_major));
-        const kernels::head::pruned::Workspace next_workspace{next_ws.data(), ws_bytes};
-        weights::Dense sliced = w;
-        sliced.rows = rows;
-        kernels::head::pruned::build(sliced, next_index, stream);
-        index_buf = std::move(next_idx);
-        ws_buf = std::move(next_ws);
-        index = next_index;
-        ws = next_workspace;
-        weights = sliced;
-        ready = true;
-        return true;
+        try {
+            cuda::DeviceBuffer next_idx(idx_bytes);
+            cuda::DeviceBuffer next_ws(ws_bytes);
+            auto next_index = kernels::head::pruned::bind_index(
+                next_idx.data(), idx_bytes, rows, w.cols, facts.sms,
+                kernels::head::pruned::default_mma_mode(facts.cc_major));
+            const kernels::head::pruned::Workspace next_workspace{next_ws.data(), ws_bytes};
+            weights::Dense sliced = w;
+            sliced.rows = rows;
+            kernels::head::pruned::build(sliced, next_index, stream);
+            index_buf = std::move(next_idx);
+            ws_buf = std::move(next_ws);
+            index = next_index;
+            ws = next_workspace;
+            weights = sliced;
+            ready = true;
+            return true;
+        } catch (const admission::Exhausted&) {
+            report_oom(oom_msg);
+            return false;
+        }
     }
 };
 

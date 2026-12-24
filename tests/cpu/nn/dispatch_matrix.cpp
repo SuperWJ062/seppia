@@ -325,6 +325,7 @@ constexpr int head_tier_rank(nn::HeadPath p) noexcept {
         case nn::HeadPath::bf16_dequant:        return 0;
         case nn::HeadPath::gemv_strip:          return 1;
         case nn::HeadPath::small_gemm_q8_strip: return 2;
+        case nn::HeadPath::mx_mma_strip:        return 3;
         case nn::HeadPath::gemv:                return 3;
         case nn::HeadPath::head_gemv:           return 3;
         case nn::HeadPath::fp8_a16:             return 3;
@@ -828,6 +829,11 @@ void test_split_mlp_dispatch_matrix() {
                         }
                         if (packed && fmt == weights::DenseFormat::mxfp8 && hidden == 2048 &&
                             m == 32) {
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090], nn::LinearPath::mx_mma);
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000], nn::LinearPath::mx_mma);
+                        }
+                        if (packed && fmt == weights::DenseFormat::mxfp8 && hidden == 2048 &&
+                            m == 64) {
                             SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090], nn::LinearPath::mxfp8_lt);
                             SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000], nn::LinearPath::mxfp8_lt);
                             SEPPIA_TEST_EQ(chosen[k_sm120a_5090],
@@ -837,7 +843,7 @@ void test_split_mlp_dispatch_matrix() {
                         }
 #ifdef SEPPIA_HAS_SM120A
                         if (packed && fmt == weights::DenseFormat::mxfp8 && hidden == 9984 &&
-                            m == 32) {
+                            m == 64) {
                             SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090],
                                            nn::LinearPath::block_gemm_120a);
                             SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000],
@@ -920,7 +926,7 @@ void test_head_dispatch_matrix() {
                     for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                         SEPPIA_TEST_CHECK(chosen[gi] != nn::HeadPath::bf16_dequant);
                     }
-                } else {
+                } else if (m > kernels::dense::k_mx_mma_max_m) {
                     for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                         SEPPIA_TEST_CHECK(chosen[gi] != nn::HeadPath::mx_mma);
                     }
@@ -1101,7 +1107,6 @@ int audit_linear_reachability_2d() {
         {P::block_gemm_120a, F::mxfp8},
         {P::block_gemm_120a, F::mxfp8_block32},
         {P::block_gemm_120a, F::fp8_block},
-        {P::block_gemm_120a, F::fp8},
 #endif
         {P::mx_mma, F::nvfp4},
         {P::mx_mma, F::mxfp8},
@@ -1138,8 +1143,8 @@ int audit_block_gemm_120a_reachability_2d() {
     using F = weights::DenseFormat;
     const DummyBuffers buf{};
     const auto profiles = make_gpu_profiles();
-    constexpr std::array<F, 5> k_fmts{
-        F::nvfp4, F::mxfp8, F::mxfp8_block32, F::fp8_block, F::fp8};
+    constexpr std::array<F, 4> k_fmts{
+        F::nvfp4, F::mxfp8, F::mxfp8_block32, F::fp8_block};
     constexpr std::array<std::pair<int, int>, 5> k_shapes{{
         {512, 2048},
         {2048, 2048},
@@ -1176,7 +1181,6 @@ int audit_block_gemm_120a_reachability_2d() {
         {P::mxfp8_tile128, F::mxfp8},
         {P::mxfp8_tile128, F::mxfp8_block32},
         {P::mxfp8_tile128, F::fp8_block},
-        {P::mxfp8_tile128, F::fp8},
     };
     return verify_reachability_2d("block_gemm_120a", hits, expected, block_gemm_120a_path_name,
                                   [](F f) { return weights::name_of(f); });
@@ -1278,10 +1282,12 @@ int audit_moe_decode_reachability_2d() {
                 weights::Expert ex{};
                 ex.w13 = buf.data;
                 ex.w13_scale = buf.scales;
-                ex.w13_factor = reinterpret_cast<const float*>(buf.zeros);
+                ex.w13_factor =
+                    (fmt == F::nvfp4) ? reinterpret_cast<const float*>(buf.zeros) : nullptr;
                 ex.w2 = buf.data;
                 ex.w2_scale = buf.scales;
-                ex.w2_factor = reinterpret_cast<const float*>(buf.zeros);
+                ex.w2_factor =
+                    (fmt == F::nvfp4) ? reinterpret_cast<const float*>(buf.zeros) : nullptr;
                 ex.w13_format = fmt;
                 ex.w2_format = fmt;
                 ex.w13_layout = layout;
@@ -1331,6 +1337,26 @@ int audit_moe_decode_reachability_2d() {
     };
     SEPPIA_TEST_EQ(up_hits.count({UP::fast_tile, F::nvfp4}), std::size_t{0});
     SEPPIA_TEST_EQ(down_hits.count({DP::fast_tile, F::nvfp4}), std::size_t{0});
+    for (F scaled_fmt : {F::mxfp4, F::mxfp8, F::fp8_block}) {
+        weights::Expert scaled{};
+        scaled.w13 = buf.data;
+        scaled.w13_scale = buf.scales;
+        scaled.w13_factor = reinterpret_cast<const float*>(buf.zeros);
+        scaled.w2 = buf.data;
+        scaled.w2_scale = buf.scales;
+        scaled.w2_factor = reinterpret_cast<const float*>(buf.zeros);
+        scaled.w13_format = scaled_fmt;
+        scaled.w2_format = scaled_fmt;
+        scaled.w13_layout = weights::ExpertLayout::row_major;
+        scaled.w2_layout = weights::ExpertLayout::row_major;
+        scaled.gate_up = weights::GateUpLayout::split;
+        const UP expect_up = (scaled_fmt == F::mxfp4) ? UP::fast_tile : UP::runtime;
+        const DP expect_dp = (scaled_fmt == F::mxfp4) ? DP::fast_tile : DP::runtime;
+        SEPPIA_TEST_EQ(kernels::moe::pick_up_path(scaled, 1, k_shapes[0], nullptr, &ws),
+                       expect_up);
+        SEPPIA_TEST_EQ(kernels::moe::pick_down_path(scaled, 1, k_shapes[0], nullptr, ws),
+                       expect_dp);
+    }
     int dead = 0;
     dead += verify_reachability_2d("moe::up", up_hits, up_expected, moe_up_path_name,
                                    [](F f) { return weights::name_of(f); });

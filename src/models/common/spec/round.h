@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace seppia::models {
 
@@ -109,6 +110,7 @@ static_assert(!std::is_polymorphic_v<WideVerifyPolicy>);
 
 struct SoloConstraintGate {
     bool constrain_round = false;
+    bool has_pending_forced = false;
     bool may_activate_wide = false;
     bool may_activate_cascade = false;
     bool may_activate_mega = false;
@@ -128,8 +130,9 @@ inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* const
     SoloConstraintGate g{};
     g.rem_force = constraint != nullptr ? constraint->remaining_before_forced_close() : -1;
     g.rem_spec = (g.rem_force >= 0) ? std::min(rem_gen, g.rem_force) : rem_gen;
+    g.has_pending_forced = (constraint != nullptr && !constraint->pending_forced_tokens().empty());
     g.constrain_round = (constraint != nullptr && constraint->is_active());
-    if (g.constrain_round) return g;
+    if (g.constrain_round || g.has_pending_forced) return g;
     g.may_activate_wide =
         constraint != nullptr && constraint->may_activate_within(min_wide_draft_tokens);
     g.may_activate_cascade =
@@ -143,6 +146,23 @@ inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* const
     return g;
 }
 
+struct TreeHwConfig {
+    bool base_hw_ready = false;
+    bool has_modifiers = false;
+    bool has_forced = false;
+    int min_tree_nodes = 8;
+};
+
+static_assert(std::is_trivially_copyable_v<TreeHwConfig>);
+static_assert(!std::is_polymorphic_v<TreeHwConfig>);
+
+constexpr bool eval_tree_hw_ready(const TreeHwConfig& cfg, const SoloConstraintGate& gate,
+                                  int rem_ctx_tokens) noexcept {
+    return cfg.base_hw_ready && !cfg.has_modifiers && !cfg.has_forced && !gate.constrain_round &&
+           !gate.has_pending_forced && !gate.may_activate_mega &&
+           gate.rem_spec >= cfg.min_tree_nodes && rem_ctx_tokens >= cfg.min_tree_nodes;
+}
+
 struct SpecRoundCommit {
     int emit_tokens = 0;
     int round_tokens = 0;
@@ -152,36 +172,6 @@ struct SpecRoundCommit {
 
 static_assert(std::is_trivially_copyable_v<SpecRoundCommit>);
 static_assert(!std::is_polymorphic_v<SpecRoundCommit>);
-
-struct ForcedClosePlan {
-    int emit_tokens = 0;
-    bool hit_stop = false;
-    bool continue_after = false;
-};
-
-static_assert(std::is_trivially_copyable_v<ForcedClosePlan>);
-static_assert(!std::is_polymorphic_v<ForcedClosePlan>);
-
-inline ForcedClosePlan plan_forced_close(std::span<const int32_t> forced_tokens,
-                                         int remaining_gen_tokens, int remaining_ctx_tokens,
-                                         std::span<const int32_t> stop_ids,
-                                         bool cancelled) noexcept {
-    ForcedClosePlan plan{};
-    const int cap = std::min({static_cast<int>(forced_tokens.size()), remaining_gen_tokens,
-                              remaining_ctx_tokens});
-    for (int i = 0; i < cap; ++i) {
-        ++plan.emit_tokens;
-        if (is_stop_token(forced_tokens[static_cast<std::size_t>(i)], stop_ids)) {
-            plan.hit_stop = true;
-            break;
-        }
-    }
-    plan.continue_after = !plan.hit_stop &&
-                          plan.emit_tokens == static_cast<int>(forced_tokens.size()) &&
-                          remaining_gen_tokens > plan.emit_tokens &&
-                          remaining_ctx_tokens > plan.emit_tokens && !cancelled;
-    return plan;
-}
 
 inline SpecRoundCommit commit_spec_round_tokens(std::span<const int32_t> committed,
                                                 int remaining_gen_tokens,
@@ -216,13 +206,46 @@ inline SpecRoundCommit commit_spec_round_tokens(std::span<const int32_t> committ
             out.hit_stop = true;
             break;
         }
-        if (!all_rows_masked && !was_active && constraint != nullptr && constraint->is_active() &&
+        if (!all_rows_masked && !was_active && constraint != nullptr &&
+            (constraint->is_active() || !constraint->pending_forced_tokens().empty()) &&
             i + 1 < raw_acc) {
             out.round_tokens = out.emit_tokens;
             out.constraint_truncated = true;
             break;
         }
     }
+    return out;
+}
+
+struct PendingForcedStep {
+    std::vector<int32_t> emitted;
+    std::vector<int32_t> feed;
+    bool hit_stop = false;
+};
+
+inline PendingForcedStep take_pending_forced_tokens(TokenConstraint* constraint, int32_t anchor,
+                                                    int rem_gen, int rem_ctx,
+                                                    std::span<const int32_t> stop_ids) {
+    PendingForcedStep out{};
+    if (constraint == nullptr || rem_gen <= 0 || rem_ctx <= 0) return out;
+    const std::span<const int32_t> view = constraint->pending_forced_tokens();
+    const int take = std::min({static_cast<int>(view.size()), rem_gen, rem_ctx});
+    if (take <= 0) return out;
+    const std::vector<int32_t> snapshot(view.begin(), view.begin() + take);
+    out.emitted.reserve(static_cast<std::size_t>(take));
+    for (int32_t ft : snapshot) {
+        constraint->accept(ft);
+        constraint->commit();
+        out.emitted.push_back(ft);
+        if (is_stop_token(ft, stop_ids)) {
+            out.hit_stop = true;
+            break;
+        }
+    }
+    const std::size_t n = out.emitted.size();
+    out.feed.reserve(n);
+    out.feed.push_back(anchor);
+    for (std::size_t i = 0; i + 1 < n; ++i) out.feed.push_back(out.emitted[i]);
     return out;
 }
 

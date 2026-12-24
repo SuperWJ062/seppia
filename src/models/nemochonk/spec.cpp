@@ -145,10 +145,12 @@ SpecStats NemochonkRuntime::run_spec_decode(
     LogitModifier modifier;
     modifier.begin(st.penalty_buf, sampling, prompt_ids, s);
     TokenConstraint* constraint = sampling.constraint.get();
+    const bool forced_mode = !sampling.forced.empty();
 
     const int32_t first_tok =
-        sample_one_from_logits(st, vocab, s, sampler, rng, hws, first_logits_dev, modifier,
-                               constraint);
+        forced_mode ? sampling.forced[0]
+                    : sample_one_from_logits(st, vocab, s, sampler, rng, hws, first_logits_dev,
+                                             modifier, constraint);
     validate_sampled_token(first_tok, vocab);
     if (constraint != nullptr) {
         constraint->accept(first_tok);
@@ -157,7 +159,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
     modifier.commit(std::span<const int32_t>(&first_tok, 1), s);
     stats.generated_tokens = 1;
 
-    if (!on_tokens(std::span<const int32_t>(&first_tok, 1))) {
+    if (on_tokens && !on_tokens(std::span<const int32_t>(&first_tok, 1))) {
         stats.finish = FinishReason::cancelled;
         return stats;
     }
@@ -165,15 +167,21 @@ SpecStats NemochonkRuntime::run_spec_decode(
         stats.finish = FinishReason::stop;
         return stats;
     }
-    if (stats.generated_tokens >= max_new_tokens) {
+    if (stats.generated_tokens >= max_new_tokens ||
+        (forced_mode &&
+         static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size())) {
         stats.finish = FinishReason::length;
+        return stats;
+    }
+    if (start_pos >= st.max_ctx) {
+        stats.finish = FinishReason::ctx_limit;
         return stats;
     }
 
     int pos = start_pos;
     int32_t anchor = first_tok;
-    std::array<int32_t, k_max_decode_m> batch_toks{};
-    std::array<int32_t, k_max_decode_m> draft_host{};
+    std::array<int32_t, k_max_wide_verify_m> batch_toks{};
+    std::array<int32_t, k_max_wide_verify_m> draft_host{};
     std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
     int32_t host_count_tmp = 0;
     if (!solo_draft_policy_.is_configured()) {
@@ -193,11 +201,16 @@ SpecStats NemochonkRuntime::run_spec_decode(
         return (hook != nullptr && hook->clock) ? hook->clock() : std::chrono::steady_clock::now();
     };
     const bool use_taps = (num_taps_ > 0 && st.dev_taps != nullptr);
-    const bool tree_hw_ready =
-        use_taps && drafter.supports_tree_mode() && weights_->moe_host_layers == 0 &&
-        sampling.temperature <= 0.0f && !modifier.is_active() && st.pruned_unembed.ready &&
-        !weights_->embed_on_host && st.dev_tree_spec != nullptr && st.dev_tree_commit != nullptr &&
-        st.dev_tree_emitted != nullptr && st.dev_taps_compact != nullptr;
+    const TreeHwConfig tree_hw_cfg{
+        .base_hw_ready = use_taps && drafter.supports_tree_mode() && weights_->moe_host_layers == 0 &&
+                         sampling.temperature <= 0.0f && st.pruned_unembed.ready &&
+                         !weights_->embed_on_host && st.dev_tree_spec != nullptr &&
+                         st.dev_tree_commit != nullptr && st.dev_tree_emitted != nullptr &&
+                         st.dev_taps_compact != nullptr,
+        .has_modifiers = modifier.is_active(),
+        .has_forced = forced_mode,
+        .min_tree_nodes = k_nemochonk_max_tree_nodes,
+    };
     struct TreeModeResetGuard {
         draft::Drafter& d;
         bool active = false;
@@ -216,12 +229,12 @@ SpecStats NemochonkRuntime::run_spec_decode(
         });
     };
     if (use_taps) {
-        const SoloConstraintGate init_gate = eval_solo_constraint_gate(
-            constraint, max_new_tokens - stats.generated_tokens, k_nemochonk_max_tree_nodes, 15,
-            draft::DraftPolicy::k_cascade_bucket_rows);
-        const int rem0 = std::min(init_gate.rem_spec, st.max_ctx - pos);
-        sync_tree_mode(tree_hw_ready && init_gate.allow_mega &&
-                       rem0 >= k_nemochonk_max_tree_nodes);
+        const int rem_gen0 = max_new_tokens - stats.generated_tokens;
+        const int rem_ctx0 = st.max_ctx - pos;
+        const SoloConstraintGate gate0 =
+            eval_solo_constraint_gate(constraint, rem_gen0, k_nemochonk_max_tree_nodes, 15,
+                                      k_max_decode_m);
+        sync_tree_mode(eval_tree_hw_ready(tree_hw_cfg, gate0, rem_ctx0));
         drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     }
     bool have_pending_prop = false;
@@ -234,136 +247,83 @@ SpecStats NemochonkRuntime::run_spec_decode(
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int rem_gen = max_new_tokens - stats.generated_tokens;
+        int rem_gen = max_new_tokens - stats.generated_tokens;
+        if (forced_mode) {
+            rem_gen = std::min(rem_gen, static_cast<int>(sampling.forced.size()) -
+                                            stats.generated_tokens);
+        }
         const int rem_ctx = st.max_ctx - pos;
-        const int round_pos_start = pos;
+        const SoloConstraintGate gate =
+            eval_solo_constraint_gate(constraint, rem_gen, k_nemochonk_max_tree_nodes, 15,
+                                      k_max_decode_m);
+        const bool tree_hw_ready = eval_tree_hw_ready(tree_hw_cfg, gate, rem_ctx);
 
-        const std::span<const int32_t> forced_view =
-            constraint != nullptr ? constraint->pending_forced_tokens()
-                                  : std::span<const int32_t>{};
-        if (!forced_view.empty()) {
-            const std::vector<int32_t> forced_seq(forced_view.begin(), forced_view.end());
-            const ForcedClosePlan fp =
-                plan_forced_close(forced_seq, rem_gen, rem_ctx, stop_ids, cancel.is_requested());
-            if (!fp.continue_after) {
-                for (int i = 0; i < fp.emit_tokens; ++i) {
-                    constraint->accept(forced_seq[static_cast<std::size_t>(i)]);
-                    constraint->commit();
+        if (!forced_mode && gate.has_pending_forced) {
+            const int take = std::min(
+                {static_cast<int>(constraint->pending_forced_tokens().size()), rem_gen, rem_ctx});
+            if (take > 0) {
+                if (hook != nullptr && hook->before_round && !hook->before_round(pos, take)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
                 }
-                const std::span<const int32_t> fspan(forced_seq.data(),
-                                                     static_cast<std::size_t>(fp.emit_tokens));
-                modifier.commit(fspan, s);
-                stats.generated_tokens += fp.emit_tokens;
-                stats.rounds += 1;
-                pos = round_pos_start + fp.emit_tokens;
+                flush_pending_gdp_if_needed(s);
+                const PendingForcedStep pf =
+                    take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
+                const int n_f = static_cast<int>(pf.emitted.size());
+                std::span<const int32_t> pages0{};
+                if (st.batch_pool_initialized && !st.host_slot_pages.empty()) {
+                    pages0 = st.host_slot_pages[0];
+                }
+                (void)prefill(PrefillRequest{.tokens = pf.feed,
+                                             .start_pos = pos,
+                                             .record_taps = drafter.has_taps(),
+                                             .cancel = cancel,
+                                             .slot_id = 0,
+                                             .page_ids = pages0,
+                                             .total_seq_tokens = pos + n_f,
+                                             .wants_logits = false},
+                              &drafter);
+                have_pending_prop = false;
+                drafter_in_sync = true;
+                modifier.commit(pf.emitted, s);
+                pos += n_f;
                 st.cur_pos = pos;
                 if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
-                const bool hit_len = stats.generated_tokens >= max_new_tokens;
-                const bool hit_ctx = pos >= st.max_ctx;
-                const bool hit_cancel =
-                    cancel.is_requested() || (on_tokens && !fspan.empty() && !on_tokens(fspan));
-                stats.drafter_synced = false;
-                stats.finish = finish_reason_of(hit_cancel, fp.hit_stop, hit_len, hit_ctx);
-                break;
+                anchor = pf.emitted.back();
+                stats.generated_tokens += n_f;
+                ++stats.rounds;
+                if (on_tokens && !on_tokens(pf.emitted)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                if (pf.hit_stop) {
+                    stats.finish = FinishReason::stop;
+                    break;
+                }
+                if (stats.generated_tokens >= max_new_tokens) {
+                    stats.finish = FinishReason::length;
+                    break;
+                }
+                if (pos >= st.max_ctx) {
+                    stats.finish = FinishReason::ctx_limit;
+                    break;
+                }
+                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                continue;
             }
-            if (hook != nullptr && hook->before_round &&
-                !hook->before_round(round_pos_start, fp.emit_tokens + 1)) {
-                stats.drafter_synced = false;
-                stats.finish = FinishReason::cancelled;
-                break;
-            }
-            flush_pending_gdp_if_needed(s);
-            std::vector<int32_t> prefill_toks;
-            prefill_toks.reserve(static_cast<std::size_t>(fp.emit_tokens + 1));
-            prefill_toks.push_back(anchor);
-            prefill_toks.insert(prefill_toks.end(), forced_seq.begin(),
-                                forced_seq.begin() + fp.emit_tokens);
-            std::vector<int32_t> pages_copy;
-            if (st.batch_pool_initialized && !st.host_slot_pages.empty()) {
-                pages_copy = st.host_slot_pages[0];
-            }
-            const PrefillResult pr = prefill(
-                PrefillRequest{
-                    .tokens = prefill_toks,
-                    .start_pos = round_pos_start,
-                    .record_taps = use_taps,
-                    .cancel = cancel,
-                    .slot_id = 0,
-                    .page_ids = pages_copy,
-                    .total_seq_tokens = round_pos_start + fp.emit_tokens + 1,
-                    .wants_logits = true,
-                },
-                &drafter);
-            if (pr.cancelled) {
-                stats.drafter_synced = false;
-                stats.finish = FinishReason::cancelled;
-                break;
-            }
-            for (int i = 0; i < fp.emit_tokens; ++i) {
-                constraint->accept(forced_seq[static_cast<std::size_t>(i)]);
-                constraint->commit();
-            }
-            modifier.commit(std::span<const int32_t>(forced_seq.data(),
-                                                     static_cast<std::size_t>(fp.emit_tokens)),
-                            s);
-            const int32_t post_tok = sample_one_from_logits(
-                st, vocab, s, sampler, rng, hws, pr.last_logits_dev, modifier, constraint);
-            validate_sampled_token(post_tok, vocab);
-            constraint->accept(post_tok);
-            constraint->commit();
-            modifier.commit(std::span<const int32_t>(&post_tok, 1), s);
-
-            std::vector<int32_t> emitted_forced;
-            emitted_forced.reserve(static_cast<std::size_t>(fp.emit_tokens + 1));
-            emitted_forced.insert(emitted_forced.end(), forced_seq.begin(),
-                                  forced_seq.begin() + fp.emit_tokens);
-            emitted_forced.push_back(post_tok);
-            const std::span<const int32_t> emit_fspan(emitted_forced);
-
-            stats.generated_tokens += fp.emit_tokens + 1;
-            stats.rounds += 1;
-            pos = round_pos_start + fp.emit_tokens + 1;
-            st.cur_pos = pos;
-            if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
-            have_pending_prop = false;
-            drafter_in_sync = true;
-            stats.drafter_synced = true;
-
-            const bool hit_stop = is_stop_token(post_tok, stop_ids);
-            const bool hit_len = stats.generated_tokens >= max_new_tokens;
-            const bool hit_ctx = pos >= st.max_ctx;
-            const bool pre_cancel = cancel.is_requested();
-            if (pre_cancel || hit_stop || hit_len || hit_ctx) {
-                const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(emit_fspan));
-                stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
-                break;
-            }
-            anchor = post_tok;
-            if (use_taps) {
-                const SoloConstraintGate next_gate = eval_solo_constraint_gate(
-                    constraint, max_new_tokens - stats.generated_tokens, k_nemochonk_max_tree_nodes,
-                    15, draft::DraftPolicy::k_cascade_bucket_rows);
-                sync_tree_mode(tree_hw_ready && next_gate.allow_mega &&
-                               std::min(next_gate.rem_spec, st.max_ctx - pos) >=
-                                   k_nemochonk_max_tree_nodes);
-            }
-            if ((on_tokens && !on_tokens(emit_fspan)) ||
-                (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_fspan))) {
-                stats.drafter_synced = false;
-                stats.finish = FinishReason::cancelled;
-                break;
-            }
-            continue;
         }
 
-        constexpr int k_min_wide_draft_tokens = 15;
-        const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
-            constraint, rem_gen, k_nemochonk_max_tree_nodes, k_min_wide_draft_tokens,
-            draft::DraftPolicy::k_cascade_bucket_rows);
         const int budget_nodes = drafter.max_verify_nodes();
         const int verify_cap =
             budget_nodes > 0 ? std::min(k_max_decode_m, budget_nodes) : k_max_decode_m;
-        const int max_verify = std::min({verify_cap, std::max(1, pre_gate.rem_spec), rem_ctx});
+        const int max_verify =
+            forced_mode ? 1 : std::min({verify_cap, gate.rem_spec, rem_ctx});
         if (max_verify <= 0) break;
 
         if (hook != nullptr && hook->before_round && !hook->before_round(pos, max_verify)) {
@@ -373,7 +333,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
         }
 
         const bool policy_allows_spec =
-            (spec_policy == nullptr) || spec_policy->should_speculate();
+            !forced_mode && ((spec_policy == nullptr) || spec_policy->should_speculate());
         int max_draft = policy_allows_spec ? std::min(max_verify - 1, drafter.max_tokens()) : 0;
         if (max_draft > 0 && spec_policy != nullptr) {
             const bool explicit_depth =
@@ -405,13 +365,21 @@ SpecStats NemochonkRuntime::run_spec_decode(
         draft::Proposal prop{};
 
         const bool fast_greedy_eligible =
-            (sampling.temperature <= 0.0f) && !modifier.is_active() && !pre_gate.constrain_round &&
-            st.pruned_unembed.ready;
+            (sampling.temperature <= 0.0f) && !modifier.is_active() && !gate.constrain_round &&
+            !forced_mode && st.pruned_unembed.ready;
 
-        if (max_draft > 0 && sampling.temperature <= 0.0f && pre_gate.allow_wide) {
+        if (max_draft > 0 && sampling.temperature <= 0.0f && gate.allow_wide) {
             const int wide_k = drafter.wide_draft_tokens(wide_probe, sampling.temperature);
-            if (wide_k >= k_min_wide_draft_tokens) {
-                k_draft = std::min(wide_k, max_verify - 1);
+            if (wide_k >= 15) {
+                int wide_verify_cap = max_verify;
+                if (fast_greedy_eligible) {
+                    const int mapped_headroom = std::max(1, st.mapped_ctx - pos);
+                    const int greedy_cap = std::min({k_max_wide_verify_m, rem_gen, rem_ctx,
+                                                     mapped_headroom,
+                                                     kernels::head::pruned::k_max_rows});
+                    wide_verify_cap = std::max(wide_verify_cap, greedy_cap);
+                }
+                k_draft = std::min(wide_k, wide_verify_cap - 1);
                 std::copy_n(wide_probe.data(), k_draft, draft_host.data());
                 used_wide_suffix = true;
                 used_suffix_bypass = true;
@@ -423,15 +391,12 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 prop = pending_prop;
                 have_pending_prop = false;
             } else {
-                if (use_taps) {
-                    sync_tree_mode(tree_hw_ready && pre_gate.allow_mega &&
-                                   max_verify >= k_nemochonk_max_tree_nodes);
-                }
+                if (use_taps) sync_tree_mode(tree_hw_ready);
                 prop =
                     drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
             }
             used_suffix_bypass = (mtp_hybrid != nullptr && mtp_hybrid->last_used_suffix_bypass());
-            if (tree_hw_ready && pre_gate.allow_mega && prop.tree_spec_dev != nullptr &&
+            if (tree_hw_ready && prop.tree_spec_dev != nullptr &&
                 max_verify >= k_nemochonk_max_tree_nodes) {
                 is_tree = true;
                 k_draft = k_nemochonk_max_tree_nodes - 1;
@@ -439,10 +404,11 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 const bool want_tail_ext =
                     (mtp_hybrid != nullptr && !used_suffix_bypass && sampling.temperature <= 0.0f &&
                      prop.host_count > 0 && prop.host_count + 2 <= max_verify - 1);
-                const bool may_activate_linear =
-                    constraint != nullptr && constraint->may_activate_within(max_verify - 1);
+                const bool may_act_dev =
+                    constraint != nullptr &&
+                    constraint->may_activate_within(std::max(1, prop.host_count));
                 const bool can_device_handoff =
-                    fast_greedy_eligible && !may_activate_linear && !weights_->embed_on_host &&
+                    fast_greedy_eligible && !may_act_dev && !weights_->embed_on_host &&
                     !want_tail_ext && prop.tokens_dev != nullptr && prop.host_count > 0 &&
                     prop.host_count <= max_verify - 1;
                 if (can_device_handoff) {
@@ -473,8 +439,9 @@ SpecStats NemochonkRuntime::run_spec_decode(
                             k_draft += added;
                         }
                     }
-                    if (constraint != nullptr &&
-                        (pre_gate.constrain_round || constraint->may_activate_within(k_draft)) &&
+                    const bool may_act_linear =
+                        constraint != nullptr && constraint->may_activate_within(k_draft);
+                    if (constraint != nullptr && (gate.constrain_round || may_act_linear) &&
                         k_draft > 0) {
                         k_draft = clip_constrained_draft(
                             constraint,
@@ -650,8 +617,12 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 bonus_tok = st.host_accept_pinned->next;
             }
         } else if (k_draft == 0) {
-            bonus_tok = sample_one_from_logits(st, vocab, s, sampler, rng, hws, st.dev_logits,
-                                               modifier, constraint);
+            if (forced_mode) {
+                bonus_tok = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
+            } else {
+                bonus_tok = sample_one_from_logits(st, vocab, s, sampler, rng, hws, st.dev_logits,
+                                                   modifier, constraint);
+            }
         } else {
             if (k_draft > 0) {
                 std::copy_n(draft_host.data(), k_draft, st.host_batch_tokens_pinned);
@@ -686,9 +657,9 @@ SpecStats NemochonkRuntime::run_spec_decode(
         }
 
         validate_sampled_token(bonus_tok, vocab);
-        const int committed = accepted_drafts + 1;
+        const int raw_committed = accepted_drafts + 1;
         if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
-            weights_->spill_moe->settle_accepted(committed);
+            weights_->spill_moe->settle_accepted(raw_committed);
             state_->pending_spill_settle_rows = 0;
             const float miss_ema = weights_->spill_moe->stats().miss_frac_ema;
             solo_draft_policy_.observe_spill_miss_rate(miss_ema);
@@ -697,36 +668,36 @@ SpecStats NemochonkRuntime::run_spec_decode(
             }
         }
 
-        std::array<int32_t, k_max_decode_m> emitted{};
+        std::array<int32_t, k_max_wide_verify_m> emitted{};
         for (int i = 0; i < accepted_drafts; ++i) {
             emitted[static_cast<std::size_t>(i)] = draft_host[static_cast<std::size_t>(i)];
         }
         emitted[static_cast<std::size_t>(accepted_drafts)] = bonus_tok;
 
-        const bool all_rows_masked =
-            (constraint != nullptr && pre_gate.constrain_round && !is_tree && !fast_greedy_verify);
         const SpecRoundCommit rc = commit_spec_round_tokens(
-            std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(committed)), rem_gen,
-            stop_ids, constraint, all_rows_masked);
+            std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(raw_committed)),
+            rem_gen, stop_ids, constraint, gate.constrain_round);
         const int kept = rc.emit_tokens;
         const bool hit_stop = rc.hit_stop;
-        const bool truncated_round = rc.constraint_truncated || (kept < committed);
+        const int committed = rc.round_tokens;
+        const int round_acc = std::max(0, committed - 1);
+        const bool forced_done =
+            forced_mode &&
+            static_cast<std::size_t>(stats.generated_tokens + kept) >= sampling.forced.size();
         const bool will_terminate =
-            hit_stop || (stats.generated_tokens + kept >= max_new_tokens) ||
+            hit_stop || forced_done || (stats.generated_tokens + kept >= max_new_tokens) ||
             (pos + kept >= st.max_ctx);
-        const int keep_acc =
-            (will_terminate || truncated_round) ? std::max(0, kept - 1) : accepted_drafts;
-        const int round_commit_tokens = keep_acc + 1;
+        const int keep_acc = will_terminate ? std::max(0, kept - 1) : round_acc;
 
         if (defer_gdp) {
             if (!is_tree) {
                 round_gdp_commit = {};
-                for (int j = 0; j < std::min(committed, k_nemochonk_max_tree_nodes); ++j) {
+                for (int j = 0; j < std::min(committed, k_max_wide_verify_m); ++j) {
                     round_gdp_commit.path[j] = static_cast<int16_t>(j);
                 }
             }
             round_gdp_commit.count =
-                static_cast<int32_t>(std::min(keep_acc + 1, k_nemochonk_max_tree_nodes));
+                static_cast<int32_t>(std::min(keep_acc + 1, k_max_wide_verify_m));
             st.pending_gdp.solo_active = true;
             st.pending_gdp.solo_commit = round_gdp_commit;
             flush_pending_gdp_if_needed(s);
@@ -801,35 +772,29 @@ SpecStats NemochonkRuntime::run_spec_decode(
             use_taps
                 ? reinterpret_cast<const uint16_t*>(is_tree ? st.dev_taps_compact : st.dev_taps)
                 : nullptr;
-        const bool has_pending_forced =
-            constraint != nullptr && !constraint->pending_forced_tokens().empty();
         const bool next_wants_spec = (spec_policy == nullptr) || spec_policy->should_speculate();
         if (use_taps) {
-            if (will_terminate || !next_wants_spec || has_pending_forced) {
+            if (will_terminate || !next_wants_spec) {
                 drafter.finish_round(
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(keep_acc)),
                     nullptr, round_taps_dev, round_pos + 1, s);
                 have_pending_prop = false;
             } else {
+                const int next_rem_gen = max_new_tokens - (stats.generated_tokens + kept);
+                const int next_rem_ctx = st.max_ctx - (round_pos + committed);
                 const SoloConstraintGate next_gate = eval_solo_constraint_gate(
-                    constraint, max_new_tokens - (stats.generated_tokens + kept),
-                    k_nemochonk_max_tree_nodes, k_min_wide_draft_tokens,
-                    draft::DraftPolicy::k_cascade_bucket_rows);
-                const int next_rem =
-                    std::min(next_gate.rem_spec, st.max_ctx - (round_pos + round_commit_tokens));
-                sync_tree_mode(tree_hw_ready && next_gate.allow_mega &&
-                               next_rem >= k_nemochonk_max_tree_nodes);
+                    constraint, next_rem_gen, k_nemochonk_max_tree_nodes, 15, k_max_decode_m);
+                sync_tree_mode(eval_tree_hw_ready(tree_hw_cfg, next_gate, next_rem_ctx));
                 pending_prop = drafter.advance(
-                    std::span<const int32_t>(emitted.data(),
-                                             static_cast<std::size_t>(round_commit_tokens)),
+                    std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(committed)),
                     nullptr, round_taps_dev, round_pos + 1, sampling.temperature,
                     rng.seed + rng.counter, s);
                 have_pending_prop = true;
             }
             drafter_in_sync = true;
         } else if (next_wants_spec) {
-            const std::span<const int32_t> verified_span(
-                batch_toks.data(), static_cast<std::size_t>(round_commit_tokens));
+            const std::span<const int32_t> verified_span(batch_toks.data(),
+                                                         static_cast<std::size_t>(committed));
             if (!drafter_in_sync && mtp_drafter_ != nullptr) {
                 mtp_drafter_->sync_last_hidden(reinterpret_cast<const uint16_t*>(st.dev_y_final),
                                                round_pos, batch_toks[0], s);
@@ -842,25 +807,21 @@ SpecStats NemochonkRuntime::run_spec_decode(
         } else {
             drafter_in_sync = false;
         }
-        stats.drafter_synced = drafter_in_sync && !truncated_round;
+        stats.drafter_synced = drafter_in_sync && (kept == committed);
 
-        pos = round_pos + round_commit_tokens;
+        pos = round_pos + (will_terminate ? (keep_acc + 1) : committed);
         st.cur_pos = pos;
         if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
         anchor = emitted[static_cast<std::size_t>(kept - 1)];
 
         if (k_draft > 0) {
             ++stats.rounds;
-            stats.accepted_tokens += keep_acc;
+            stats.draft_tokens += k_draft;
+            stats.accepted_tokens += round_acc;
         }
         stats.generated_tokens += kept;
 
-        if (!on_tokens(kept_span)) {
-            stats.drafter_synced = false;
-            stats.finish = FinishReason::cancelled;
-            break;
-        }
-        if (hook != nullptr && hook->after_round && !hook->after_round(pos, kept_span)) {
+        if (on_tokens && !on_tokens(kept_span)) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
@@ -869,12 +830,17 @@ SpecStats NemochonkRuntime::run_spec_decode(
             stats.finish = FinishReason::stop;
             break;
         }
-        if (stats.generated_tokens >= max_new_tokens) {
+        if (forced_done || stats.generated_tokens >= max_new_tokens) {
             stats.finish = FinishReason::length;
             break;
         }
         if (pos >= st.max_ctx) {
             stats.finish = FinishReason::ctx_limit;
+            break;
+        }
+        if (hook != nullptr && hook->after_round && !hook->after_round(pos, kept_span)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
             break;
         }
     }

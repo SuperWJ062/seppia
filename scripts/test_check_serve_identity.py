@@ -154,6 +154,8 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     "near_tie_bool_lp",
                     "near_tie_micro_0001",
                     "repeat_micro_tie",
+                    "repeat_cache_shift_tie",
+                    "repeat_cache_shift_drift",
                     "post_batch_micro_tie",
                     "logprobs_unsupported",
                     "vision_repeat_drift",
@@ -281,6 +283,23 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                                 _tok_row(" tail", -0.02, [(" tail", -0.02)]),
                             ]
                         }
+                elif state.mode in ("repeat_cache_shift_tie", "repeat_cache_shift_drift"):
+                    prefix_tok = "ok "
+                    if not concurrent and call_num == 2:
+                        chosen = "beta"
+                    elif state.mode == "repeat_cache_shift_drift" and not concurrent and call_num == 4:
+                        chosen = "gamma"
+                    else:
+                        chosen = "alpha"
+                    text = f"{prefix_tok}{chosen} tail"
+                    if req.get("logprobs"):
+                        logprobs_obj = {
+                            "content": [
+                                _tok_row(prefix_tok, -0.01, [(prefix_tok, -0.01)]),
+                                _tok_row(chosen, -0.5, [("alpha", -0.5), ("beta", -0.52)]),
+                                _tok_row(" tail", -0.02, [(" tail", -0.02)]),
+                            ]
+                        }
                 elif state.mode == "post_batch_micro_tie":
                     prefix_tok = "ok "
                     chosen = "beta" if after_batch else "alpha"
@@ -340,6 +359,8 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                         reuse_mode = "none"
                     elif state.mode == "kv_reuse_none_stat" and (is_single_followup or is_alt_followup):
                         reuse_mode = "none"
+                    if state.mode in ("repeat_cache_shift_tie", "repeat_cache_shift_drift") and not concurrent:
+                        cached_toks = {1: 0, 2: 160, 3: 176}.get(call_num, 176)
                     state.seen_prefixes.append(prompt)
                     state.last_reuse = reuse_mode
                 self._send_json(
@@ -1081,6 +1102,147 @@ def test_tekken_think_tag_logprob_tie_alignment() -> None:
     assert abs(info["gap_nats"] - 0.125) < 1e-4, info
 
 
+def test_think_end_stripped_whitespace_logprob_alignment() -> None:
+    def _row(tok: str, lp: float, alts: list[tuple[str, float]]) -> dict:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": v} for t, v in alts],
+        }
+
+    lp_payload = {
+        "text": "<think>ok</think>{\"k\":1}",
+        "logprobs": [
+            _row("ok", -0.001, [("ok", -0.001), ("no", -7.0)]),
+            _row("\n", -0.001, [("\n", -0.001), (" ", -7.0)]),
+            _row("</think>", -0.001, [("</think>", -0.001), (" ", -7.0)]),
+            _row("\n\n", -0.001, [("\n\n", -0.001), ("\n", -7.0)]),
+            _row("{\"k\":", -0.001, [("{\"k\":", -0.001), ("{\"x\":", -7.0)]),
+            _row("1}", -0.68, [("1}", -0.68), ("2}", -0.71)]),
+        ],
+    }
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "slot_json",
+        {"text": "<think>ok</think>{\"k\":1}", "finish_reason": "stop"},
+        {"text": "<think>ok</think>{\"k\":2}", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert abs(info["gap_nats"] - 0.03) < 1e-4, info
+
+
+def test_repeat_cache_shift_tie_and_drift() -> None:
+    srv, url, _ = _start_mock("repeat_cache_shift_tie")
+    try:
+        rep = csi.run_identity_suite(url, concurrency=2, run_long_prompt=False)
+        assert rep["passed"] and rep["checks"]["repeat"] == "PASS", rep
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    srv2, url2, _ = _start_mock("repeat_cache_shift_drift")
+    try:
+        rep2 = csi.run_identity_suite(url2, concurrency=2, run_long_prompt=False)
+        assert not rep2["passed"] and rep2["checks"]["repeat"] == "FAIL", rep2
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+
+def test_recipient_header_think_logprob_alignment() -> None:
+    def _row(tok: str, lp: float, tops: list[tuple[str, float]]) -> dict[str, Any]:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": p} for t, p in tops],
+        }
+
+    lp_payload = {
+        "text": "<think>We need to define convention:</think>",
+        "logprobs": [
+            _row("<|channel>", -0.001, [("<|channel>", -0.001)]),
+            _row("thought", -0.001, [("thought", -0.001)]),
+            _row("\n", -0.001, [("\n", -0.001)]),
+            _row("We need to define ", -0.01, [("We need to define ", -0.01)]),
+            _row("convention:", -0.50, [("convention:", -0.50), ("what", -0.51)]),
+        ],
+    }
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>We need to define convention:</think>", "finish_reason": "length"},
+        {"text": "<think>We need to define what</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert abs(info["gap_nats"] - 0.01) < 1e-4, info
+
+    # Muse-Glimmer style recipient_header with content="" (all tokens inside <think>...</think>),
+    # including a header token ("to") that would falsely prefix-match body ("to define ...").
+    mg_lp = {
+        "text": "<think>to define convention: fib(0)=</think>",
+        "logprobs": [
+            _row("", -0.001, [("", -0.001)]),
+            _row(" ", -0.001, [(" ", -0.001)]),
+            _row("to", -0.001, [("to", -0.001)]),
+            _row("=", -0.001, [("=", -0.001)]),
+            _row("self", -0.001, [("self", -0.001)]),
+            _row(" constrain", -0.001, [(" constrain", -0.001)]),
+            _row("=", -0.001, [("=", -0.001)]),
+            _row("none", -0.001, [("none", -0.001)]),
+            _row("<|message|>", -0.001, [("<|message|>", -0.001)]),
+            _row("to", -0.01, [("to", -0.01)]),
+            _row(" define", -0.01, [(" define", -0.01)]),
+            _row(" convention", -0.52, [(" convention", -0.52), (" what", -0.56)]),
+            _row(": fib(0)=", -0.01, [(": fib(0)=", -0.01)]),
+        ],
+    }
+    failures_mg: list[str] = []
+    ok_mg, info_mg = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>to define convention: fib(0)=</think>", "finish_reason": "length"},
+        {"text": "<think>to define what is n-th?</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: mg_lp,
+        failures=failures_mg,
+    )
+    assert ok_mg and not failures_mg and info_mg is not None, (ok_mg, failures_mg, info_mg)
+    assert abs(info_mg["gap_nats"] - 0.04) < 1e-4, info_mg
+
+    # Real divergence (> max_logprob_gap) under the same recipient_header must still fail with logprob gap (not text mismatch).
+    mg_lp_wide = {
+        "text": mg_lp["text"],
+        "logprobs": [
+            (
+                _row(" convention", -0.52, [(" convention", -0.52), (" what", -0.95)])
+                if r["token"] == " convention"
+                else r
+            )
+            for r in mg_lp["logprobs"]
+        ],
+    }
+    failures_wide: list[str] = []
+    ok_wide, info_wide = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>to define convention: fib(0)=</think>", "finish_reason": "length"},
+        {"text": "<think>to define what is n-th?</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: mg_lp_wide,
+        failures=failures_wide,
+    )
+    assert not ok_wide and info_wide is None and failures_wide, (ok_wide, info_wide, failures_wide)
+    assert "logprob gap 0.4300 nats" in failures_wide[0], failures_wide
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1097,7 +1259,10 @@ def main() -> int:
     test_strict_perf_spec_covers_decode_na_and_allow_fallback_note()
     test_symmetric_bf16_zero_nat_tie_when_lp_matches_batch()
     test_tekken_think_tag_logprob_tie_alignment()
-    print("PASS test_check_serve_identity (15/15)")
+    test_think_end_stripped_whitespace_logprob_alignment()
+    test_repeat_cache_shift_tie_and_drift()
+    test_recipient_header_think_logprob_alignment()
+    print("PASS test_check_serve_identity (18/18)")
     return 0
 
 

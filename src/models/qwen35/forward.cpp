@@ -1,6 +1,7 @@
 #include "models/qwen35/internal.h"
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -339,12 +340,16 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
             const auto bu = static_cast<std::size_t>(bank);
             float* conv_st = state_->gdn_conv[bu][gi];
             float* rec_st = state_->gdn_rec[gi];
-            if (tokens == 1 && !has_qkvz && !has_ba) {
-                out_q8_ready = kernels::gdn::recurrent_step_conv_norm_gated_q8(
+            bool ran_fused_conv = false;
+            if (tokens == 1 && !has_qkvz && !has_ba && out_q8.qs != nullptr &&
+                out_q8.ds != nullptr) {
+                ran_fused_conv = kernels::gdn::recurrent_step_conv_norm_gated_q8(
                     shape, qkv_ptr, gw.conv_w, conv_st, a_ptr, b_ptr, gw.a_log, gw.dt_bias,
                     gw.a_is_neg_exp, rec_st, rec_st, z_ptr, gw.norm_w, gated_out.data, out_q8.qs,
                     out_q8.ds, state_->dev_gdn_head_counters, c.stream);
-            } else {
+                out_q8_ready = ran_fused_conv;
+            }
+            if (!ran_fused_conv) {
                 kernels::gdn::conv1d_silu_strided(qkv_ptr, qkv_stride, gw.conv_w, conv_st, conv_st,
                                                   qkv_conv.data, tokens, qkv_dim, conv_k, c.stream);
                 const int key_dim = k_heads * head_dim;
@@ -876,16 +881,22 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
     const bool spill_staged_prefill =
         use_spill_moe && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
+    const bool has_expert_lora = !mw.expert_lora.empty();
     const int decode_limit = kernels::moe::decode_chunk_limit(mw.experts, shape);
-    const bool can_s8tc = kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
-    const bool can_nvfp4 = kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
+    const bool can_s8tc =
+        !has_expert_lora && kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
+    const bool can_nvfp4 =
+        !has_expert_lora && kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
+    const bool allow_chunked_decode =
+        (mw.experts.w13_format == weights::ExpertFormat::nvfp4 ||
+         mw.experts.w13_format == weights::ExpertFormat::mxfp4);
     const bool use_prefill_path =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
             : use_prefill_moe_path(is_prefill, tokens, decode_limit, cache.active(),
-                                   weights_->moe_cache.live_slots, cache.fetch_scratch_slots,
-                                   shape.experts, shape.top_k);
+                                   cache.min_occupied_slots, cache.fetch_scratch_slots,
+                                   shape.experts, shape.top_k, allow_chunked_decode);
 
     if (!use_prefill_path) {
         auto top_idx = c.alloc<int32_t>(tokens, shape.top_k);
@@ -896,8 +907,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         auto moe_acc = c.alloc<float>(tokens, hidden);
         const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                           state_->moe_counters, state_->moe_counter_bytes};
-        const nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts,
-                          &cfg_.profile.precision.paths, shape};
+        nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths,
+                    shape};
+        moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
 
         const bool piggyback_gate = (mw.shared_gate_inp.format == weights::DenseFormat::bf16 &&
                                      mw.shared_gate_inp.data != nullptr);
@@ -945,21 +957,27 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             launch_forked_shared();
         }
 
-        kernels::dense::router(
-            {.x_bf16 = x.data,
-             .m = tokens,
-             .w_bf16 = mw.router_w,
-             .idx = top_idx.data,
-             .wts = top_wts.data,
-             .hidden = shape.hidden,
-             .experts = shape.experts,
-             .top_k = shape.top_k,
-             .workspace = {state_->router_scratch, state_->router_scratch_bytes,
-                           state_->router_counters, state_->router_counter_bytes},
-             .score = RouterScore::softmax,
-             .extra_row_w_bf16 = piggyback_gate ? mw.shared_gate_inp.data : nullptr,
-             .extra_row_out_bf16 = piggyback_gate ? shared_gate_logit.data : nullptr},
-            cfg_.facts, cfg_.profile.precision.paths, c.stream);
+        constexpr int k_router_strip = kernels::dense::k_max_batch_decode_m;
+        for (int off = 0; off < tokens; off += k_router_strip) {
+            const int n = std::min(k_router_strip, tokens - off);
+            kernels::dense::router(
+                {.x_bf16 = x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.hidden),
+                 .m = n,
+                 .w_bf16 = mw.router_w,
+                 .idx = top_idx.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.top_k),
+                 .wts = top_wts.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.top_k),
+                 .hidden = shape.hidden,
+                 .experts = shape.experts,
+                 .top_k = shape.top_k,
+                 .workspace = {state_->router_scratch, state_->router_scratch_bytes,
+                               state_->router_counters, state_->router_counter_bytes},
+                 .score = RouterScore::softmax,
+                 .extra_row_w_bf16 = piggyback_gate ? mw.shared_gate_inp.data : nullptr,
+                 .extra_row_out_bf16 =
+                     piggyback_gate ? (shared_gate_logit.data + static_cast<std::size_t>(off))
+                                    : nullptr},
+                cfg_.facts, cfg_.profile.precision.paths, c.stream);
+        }
         if (active_rows_dev != nullptr && tokens > 1 && !cache.active()) {
             hybrid_ops::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   active_rows_dev, c.stream);
@@ -1038,8 +1056,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
 
     run_shared(c, false);
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    const nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths,
-                      shape};
+    nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths,
+                shape};
+    moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
     const kernels::moe::cache::Table* cache_ptr =
         (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
     nn::PrefillMissStage spill_stage{};
@@ -1263,7 +1282,8 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                             state_->pruned_unembed.index,
                             state_->dev_topk_ids + static_cast<std::size_t>(off) * want_k,
                             state_->dev_topk_vals + static_cast<std::size_t>(off) * want_k, pws,
-                            c.stream, nullptr, false);
+                            c.stream, nullptr, false,
+                            solo_tree_spec ? &state_->dev_step_in->solo_args.top_k : nullptr);
                     }
                 }
             }
@@ -1469,7 +1489,7 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
                 cuda::sync_stage(state_->ev_prefill_embed_done);
                 state_->prefill_embed_in_flight = false;
             }
-            if (auto p = cuda::try_pin(want_b, cuda::k_default_pin_headroom_bytes);
+            if (auto p = cuda::try_pin(want_b);
                 p && p->is_pinned()) {
                 state_->prefill_embed_pinned = std::move(*p);
                 state_->prefill_embed_cap_bytes = state_->prefill_embed_pinned.bytes();
@@ -1771,9 +1791,7 @@ void Qwen35Runtime::allocate_scratch() {
     };
     std::size_t peak_prefill = measure_peak(cap);
     if (cap > k_min_vram_clamped_chunk) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t free_bytes = cuda::device_vram_info().free_bytes;
         const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
         constexpr std::size_t k_prefill_headroom_bytes = std::size_t{256} << 20;
         const std::size_t reserve_bytes =

@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/stream.h"
+#include "edit/edit.h"
 #include "engine/live.h"
 #include "engine/options.h"
 #include "models/common/model.h"
@@ -26,18 +27,18 @@ constexpr int k_validate_batch_verify_rows = 20;
 LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
     CUDA_CHECK(cudaSetDevice(options.device_index));
 
-    ResolvedOptions resolved{};
-    gpu::Facts facts{};
-    models::DetectedModel detected{};
     Options plan_opts = options;
+    plan_opts.use_pruned_unembed = false;
     if (enable_multi_shape && plan_opts.max_batch_slots < k_validate_batch_slots) {
         plan_opts.max_batch_slots = k_validate_batch_slots;
     }
-    gpu::MemoryPlan plan = plan_engine_memory(plan_opts, false, &resolved, &facts, &detected);
-    if (!plan.is_feasible && enable_multi_shape &&
+    MemoryPlanResult selection = plan_engine_memory(plan_opts, false);
+    if (!selection.plan.is_feasible && enable_multi_shape &&
         plan_opts.max_batch_slots != options.max_batch_slots) {
-        plan = plan_engine_memory(options, false, &resolved, &facts, &detected);
+        plan_opts.max_batch_slots = options.max_batch_slots;
+        selection = plan_engine_memory(plan_opts, false);
     }
+    const gpu::MemoryPlan& plan = selection.plan;
     if (!plan.is_feasible) {
         throw std::runtime_error("validate::LogitsSession: " + plan.reject_reason);
     }
@@ -46,10 +47,8 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
     (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-    models::RuntimeConfig cfg =
-        make_runtime_config(resolved, facts, plan, false, enable_multi_shape);
-    cfg.model = detected.config;
-    edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
+    models::RuntimeConfig cfg = make_runtime_config(selection, false, enable_multi_shape);
+    edit::Plan edit_plan = edit::upload(selection.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
 
     const models::BatchSpec spec = runtime_->batch_spec();
@@ -74,10 +73,15 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     } else {
-        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens, init_pages * pt);
+        models::PoolConfig pool_cfg{};
+        pool_cfg.max_slots = 1;
+        pool_cfg.reserved_kv_pages = pages;
+        pool_cfg.initial_kv_pages = init_pages;
+        runtime_->init_batch_pool(pool_cfg);
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     }
+    selection.sources.revalidate();
 }
 
 LogitsSession::~LogitsSession() noexcept {

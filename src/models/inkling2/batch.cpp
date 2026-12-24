@@ -1,11 +1,15 @@
 #include "models/inkling2/internal.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "gpu/layout.h"
+#include "seppia/vram.h"
 #include "kernels/dense/dense.h"
+#include "models/common/head_policy.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
@@ -220,6 +224,9 @@ void Inkling2Runtime::allocate_batch_state() {
         const std::size_t hbytes = math::align_up(
             static_cast<std::size_t>(max_rows + 1) * sizeof(int64_t), k_align);
         auto pinned = cuda::try_pin(hbytes);
+        if (!pinned) {
+            perf::state().note("unpinned_host", "inkling2: batch IO staging fell back to pageable");
+        }
         state_->batch_io_pinned =
             pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hbytes);
         state_->host_batch_tokens_pinned =
@@ -279,8 +286,8 @@ void Inkling2Runtime::allocate_batch_state() {
     }
 
     state_->host_slot_pages.assign(static_cast<std::size_t>(slots), {});
-    state_->batch_sampler.init(k_vocab_unpadded, slots, max_rows, 0.0f, std::min(max_rows, 32),
-                               kernels::head::pruned::k_max_top_k);
+    state_->batch_sampler.init(k_vocab_unpadded, slots, max_rows, stream_.get(), 0.0f,
+                               std::min(max_rows, 32), kernels::head::pruned::k_max_top_k);
 }
 
 void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
@@ -301,27 +308,41 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
     if (total_slots > 1) {
         state_->reallocate_fixed(total_slots, stream_.get());
     }
-    finalize_single_stream_graphs(bounds.reserved_ctx_tokens, bounds.initial_mapped_ctx_tokens);
+    bind_single_stream(bounds.reserved_ctx_tokens, bounds.initial_mapped_ctx_tokens);
     allocate_batch_state();
-    state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
     state_->batch_pool_initialized = true;
 }
 
 int Inkling2Runtime::grow_kv_pages(int target_pages) {
-    const int clamped = std::clamp(target_pages, 1, std::max(1, state_->max_kv_pages));
-    const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
+    const int cur_pages = std::max(1, math::ceil_div(state_->max_ctx_tokens, k_page_tokens));
+    const int clamped = std::clamp(target_pages, cur_pages, std::max(cur_pages, state_->max_kv_pages));
+    if (clamped <= cur_pages) {
+        state_->mapped_kv_pages = cur_pages;
+        return cur_pages;
+    }
+
+    const std::size_t avail_above_floor = cuda::available_vram_above_floor(-1, cfg_.vram_floor_bytes);
+    const auto& layout = cfg_.memory_plan.kv_layout;
+    const auto budget = vram::sat_add(layout.mapped_bytes(cur_pages), avail_above_floor);
+    const int fit_pages = std::max(cur_pages, layout.fitting_pages(budget, clamped));
+    if (fit_pages < clamped) {
+        perf::state().note("kv_grow_vram_floor_clamped",
+                           "inkling2: VMM KV grow clamped to VRAM floor headroom");
+    }
+
+    const int target_tokens = std::min(cfg_.max_ctx_tokens, fit_pages * k_page_tokens);
     if (target_tokens > state_->max_ctx_tokens) {
-        const bool va_may_move = state_->k_heaps[0].is_fallback();
-        if (va_may_move) invalidate_kv_graphs();
+        invalidate_kv_graphs();
         try {
             state_->map_ctx(target_tokens, stream_.get());
-        } catch (...) {
+        } catch (const admission::Exhausted&) {
             (void)cudaGetLastError();
             perf::state().note("kv_grow_oom_clamped",
                                "inkling2: VMM KV grow hit VRAM ceiling; kept prior mapping");
         }
     }
-    state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
     return state_->mapped_kv_pages;
 }
 
@@ -330,11 +351,10 @@ int Inkling2Runtime::shrink_kv_pages(int target_pages) {
     const int clamped = std::clamp(target_pages, min_pages, std::max(min_pages, state_->max_kv_pages));
     const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
     if (target_tokens < state_->max_ctx_tokens) {
-        const bool va_may_move = state_->k_heaps[0].is_fallback();
-        if (va_may_move) invalidate_kv_graphs();
+        invalidate_kv_graphs();
         state_->shrink_ctx(target_tokens, stream_.get());
     }
-    state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
     return state_->mapped_kv_pages;
 }
 
@@ -472,27 +492,30 @@ SlotSampleResult Inkling2Runtime::sample_slot_logits(int32_t slot_id, const Slot
                                                       stream_.get());
 }
 
+SlotSampleResult Inkling2Runtime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                                    int64_t logits_stride_elems, int row_idx,
+                                                    const SlotSampling& sampling,
+                                                    const uint32_t* bitmask_host,
+                                                    int bitmask_stride_words) {
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "inkling2::sample_logits_row: slot_id out of range");
+    const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
+    const int64_t stride =
+        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(k_logits_stride);
+    SEPPIA_CHECK(base != nullptr && row_idx >= 0, "inkling2::sample_logits_row: invalid logits");
+    const float* logits_ptr =
+        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
+    return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr,
+                                                      static_cast<int>(stride), sampling,
+                                                      bitmask_host, bitmask_stride_words,
+                                                      stream_.get());
+}
+
 bool Inkling2Runtime::describe_page_segments(std::span<const int32_t> page_ids,
                                              std::optional<SlotRef> state_slot,
                                              cuda::PackPlan& plan) const {
     describe_inkling2_segments(*state_, page_ids, state_slot, plan);
     return true;
-}
-
-std::size_t Inkling2Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                        std::optional<SlotRef> state_slot, void* dst_dev,
-                                        std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                        Stream aux_stream) {
-    return pack_runtime_pages(*this, park_dma_, page_ids, state_slot, dst_dev, dst_cap_bytes,
-                              byte_offset, aux_stream);
-}
-
-void Inkling2Runtime::unpack_pages(std::span<const int32_t> page_ids,
-                                   std::optional<SlotRef> state_slot, const void* src_dev,
-                                   std::size_t src_bytes, std::size_t byte_offset,
-                                   Stream aux_stream) {
-    unpack_runtime_pages(*this, park_dma_, page_ids, state_slot, src_dev, src_bytes, byte_offset,
-                         aux_stream);
 }
 
 std::size_t Inkling2Runtime::measure_batch_scratch_bytes(int max_rows) {
@@ -656,6 +679,38 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
         res.tap_row_stride_elems = k_num_taps * k_hidden;
     }
     return res;
+}
+
+void Inkling2Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
+                                        std::span<const int> verify_row_buckets,
+                                        std::size_t vram_floor_bytes) {
+    if (!cfg_.use_cuda_graphs || !state_->batch_pool_initialized) return;
+
+    const bool taps = drafter_ && drafter_->has_taps();
+    step_graphs_.prepare(vram_floor_bytes, [&] {
+        prepare_single_stream_graphs();
+        for (int slots : slot_buckets) {
+            if (slots < 1 || slots > state_->max_slots) continue;
+            const bool fast = pruned_unembed_.ready ||
+                              dense::supports_s8tc_q6k_topk(weights_->unembed, slots, 1);
+            const int bindings = slots == 1 ? state_->max_slots : 1;
+            for (int first = 0; first < bindings; ++first) {
+                prepare_decode(*this, slots, fast, taps, first);
+            }
+            for (int rows : verify_row_buckets) {
+                if (rows <= slots || rows > slots * kernels::control::k_max_decode_rows ||
+                    rows > state_->batch_logits_rows || rows > state_->batch_stash_max_rows) {
+                    continue;
+                }
+                prepare_batch(*this, {slots, rows, WarmHead::greedy, taps});
+                prepare_batch(*this, {slots, rows, WarmHead::dense, taps});
+            }
+        }
+        state_->reset(stream_.get());
+        scratch_->reset_counters(stream_.get());
+        if (drafter_) drafter_->reset(stream_.get());
+        cuda::sync_setup(stream_.get());
+    });
 }
 
 }  // namespace seppia::models::inkling2

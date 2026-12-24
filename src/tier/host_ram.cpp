@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/memory.h"
+#include "core/os.h"
 #include "core/stream.h"
 #include "core/perf.h"
 #include "tier/internal.h"
@@ -9,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +25,7 @@ namespace seppia::tier {
 namespace {
 
 constexpr uint64_t k_spill_id_bit = uint64_t{1} << 63;
+constexpr std::size_t k_restore_chunk_bytes = std::size_t{16} << 20;
 
 constexpr bool is_spill_id(uint64_t id) noexcept { return (id & k_spill_id_bit) != 0; }
 constexpr uint64_t wrap_spill_id(uint64_t id) noexcept { return id | k_spill_id_bit; }
@@ -37,7 +40,9 @@ class HostRam final : public Store {
 
     ~HostRam() noexcept override {
         std::lock_guard lock(mu_);
-        for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
+        for (auto& [id, evs] : events_) {
+            for (auto& ev : evs) cuda::drain_teardown(ev);
+        }
         events_.clear();
     }
 
@@ -91,9 +96,9 @@ class HostRam final : public Store {
         const std::size_t dst_bytes = validate_spans(dst, "HostRam", "restore");
         return restore_chunked(
             id, dst_bytes,
-            [&dst](std::size_t, std::size_t, const std::byte* host_src, bool host_is_pinned,
-                   Stream s) {
-                copy_spans_h2d(host_src, dst, s);
+            [&dst](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
+                   bool host_is_pinned, Stream s) {
+                copy_spans_h2d_slice(host_src, offset_bytes, chunk_bytes, dst, s);
                 if (!host_is_pinned) cuda::sync_setup(s);
                 return true;
             },
@@ -135,7 +140,8 @@ class HostRam final : public Store {
                 "tier::HostRam::restore_bytes: out_blob size mismatch payload_bytes");
         }
         if (auto it = events_.find(id); it != events_.end()) {
-            cuda::sync_download(it->second);
+            for (auto& ev : it->second) cuda::sync_download(ev);
+            it->second.clear();
         }
         if (alloc->payload_bytes > 0) {
             std::memcpy(out_blob.data(), pinned_.data() + alloc->offset_bytes,
@@ -163,28 +169,22 @@ class HostRam final : public Store {
             }
             return std::nullopt;
         }
-        struct SlabSlotGuard {
-            Slab& slab;
-            uint64_t slot_id = 0;
-            ~SlabSlotGuard() noexcept {
-                if (slot_id != 0) (void)slab.free(slot_id);
+        SlabSlotGuard guard{slab_, alloc->id, stream, false};
+        if (total_bytes > 0) {
+            guard.dma_started = true;
+            if (!write_chunk(0, total_bytes, pinned_.data() + alloc->offset_bytes, true, stream)) {
+                return std::nullopt;
             }
-        };
-        SlabSlotGuard guard{slab_, alloc->id};
-        if (total_bytes > 0 &&
-            !write_chunk(0, total_bytes, pinned_.data() + alloc->offset_bytes, true, stream)) {
-            return std::nullopt;
         }
-        cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
-        ev.record(stream);
-        events_[alloc->id] = std::move(ev);
+        record_event_locked(alloc->id, stream);
         guard.slot_id = 0;
         return alloc->id;
     }
 
     bool restore_chunked(uint64_t id, std::size_t total_bytes, const ChunkReader& read_chunk,
-                         Stream stream) override {
-        std::lock_guard lock(mu_);
+                         Stream stream, CancelToken cancel = {}) override {
+        if (cancel.is_requested()) return false;
+        std::unique_lock lock(mu_);
         if (is_spill_id(id)) {
             if (!spill_tier_) return false;
             const uint64_t disk_id = unwrap_spill_id(id);
@@ -196,72 +196,149 @@ class HostRam final : public Store {
             }
             Entry promoted = disk_meta->entry;
             std::vector<SlabEvicted> evicted;
-            auto alloc = slab_.alloc(promoted, total_bytes, &evicted, 0);
+            auto alloc = slab_.alloc(promoted, total_bytes, &evicted, 0, false);
             drain_and_spill_locked(evicted, disk_id);
             if (alloc) {
-                struct SlabSlotGuard {
-                    Slab& slab;
-                    uint64_t slot_id = 0;
-                    ~SlabSlotGuard() noexcept {
-                        if (slot_id != 0) (void)slab.free(slot_id);
-                    }
-                };
-                SlabSlotGuard guard{slab_, alloc->id};
-                const std::span<std::byte> slot_buf(pinned_.data() + alloc->offset_bytes,
-                                                    total_bytes);
-                if (!spill_tier_->restore_bytes(disk_id, slot_buf)) return false;
-                if (total_bytes > 0 && !read_chunk(0, total_bytes, slot_buf.data(), true, stream)) {
+                SlabPinGuard pin_guard(slab_, alloc->id);
+                if (!pin_guard) {
+                    (void)slab_.free(alloc->id);
                     return false;
                 }
-                cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
-                ev.record(stream);
-                events_[alloc->id] = std::move(ev);
-                guard.slot_id = 0;
+                std::byte* const slot_ptr = pinned_.data() + alloc->offset_bytes;
+                lock.unlock();
+
+                struct PromoteRollbackGuard {
+                    std::unique_lock<std::mutex>& lock;
+                    std::condition_variable& cv;
+                    Slab& slab;
+                    SlabPinGuard& pin;
+                    uint64_t slot_id = 0;
+                    Stream stream = nullptr;
+                    bool committed = false;
+                    bool dma_started = false;
+                    ~PromoteRollbackGuard() noexcept {
+                        if (!committed) {
+                            if (lock.owns_lock()) lock.unlock();
+                            if (dma_started) cuda::drain_teardown(stream);
+                            lock.lock();
+                            pin.reset();
+                            if (slot_id != 0) (void)slab.free(slot_id);
+                            cv.notify_all();
+                        }
+                    }
+                } promote_guard{lock, pin_cv_, slab_, pin_guard, alloc->id, stream, false, false};
+
+                std::size_t copied = 0;
+                const bool ok = spill_tier_->restore_chunked(
+                    disk_id, total_bytes,
+                    [&](std::size_t offset_bytes, std::size_t chunk_bytes,
+                        const std::byte* host_src, bool, Stream s) {
+                        if (cancel.is_requested()) return false;
+                        if (s != stream || !host_src || offset_bytes != copied || chunk_bytes == 0 ||
+                            chunk_bytes > total_bytes - copied) {
+                            throw std::invalid_argument("tier::HostRam: invalid promotion chunk");
+                        }
+                        std::memcpy(slot_ptr + offset_bytes, host_src, chunk_bytes);
+                        promote_guard.dma_started = true;
+                        if (!read_chunk(offset_bytes, chunk_bytes, slot_ptr + offset_bytes, true, s)) {
+                            return false;
+                        }
+                        copied += chunk_bytes;
+                        return !cancel.is_requested();
+                    },
+                    stream, cancel);
+                if (!ok || cancel.is_requested()) return false;
+                if (copied != total_bytes) {
+                    throw std::invalid_argument("tier::HostRam: incomplete promotion");
+                }
+
+                lock.lock();
+                if (spill_tier_->meta(disk_id) != disk_meta || cancel.is_requested()) return false;
+                record_event_locked(alloc->id, stream);
+                slab_.mark_restorable(alloc->id);
+                pin_guard.reset();
+                promote_guard.committed = true;
+                pin_cv_.notify_all();
                 return true;
             }
-            return spill_tier_->restore_chunked(disk_id, total_bytes, read_chunk, stream);
+            Store* const spill = spill_tier_.get();
+            lock.unlock();
+            return spill->restore_chunked(disk_id, total_bytes, read_chunk, stream, cancel) &&
+                   spill->meta(disk_id) == disk_meta && !cancel.is_requested();
         }
         const auto alloc = slab_.lookup(id);
         if (!alloc) return false;
         if (total_bytes != alloc->payload_bytes) {
             throw std::invalid_argument("tier::HostRam::restore: dst bytes mismatch payload_bytes");
         }
-        auto ev_it = events_.find(id);
-        if (ev_it != events_.end()) {
-            ev_it->second.wait(stream);
+        SlabPinGuard pin_guard(slab_, id);
+        if (!pin_guard) return false;
+        if (auto ev_it = events_.find(id); ev_it != events_.end()) {
+            for (auto& ev : ev_it->second) ev.wait(stream);
         }
-        if (total_bytes > 0 &&
-            !read_chunk(0, total_bytes, pinned_.data() + alloc->offset_bytes, true, stream)) {
-            return false;
+        const std::byte* const slot_ptr = pinned_.data() + alloc->offset_bytes;
+        lock.unlock();
+
+        struct UnlockPinGuard {
+            std::unique_lock<std::mutex>& lock;
+            std::condition_variable& cv;
+            SlabPinGuard& pin;
+            Stream stream;
+            bool committed = false;
+            bool dma_started = false;
+            ~UnlockPinGuard() noexcept {
+                if (!committed) {
+                    if (lock.owns_lock()) lock.unlock();
+                    if (dma_started) cuda::drain_teardown(stream);
+                    lock.lock();
+                    pin.reset();
+                    cv.notify_all();
+                }
+            }
+        } unpin_guard{lock, pin_cv_, pin_guard, stream, false, false};
+
+        for (std::size_t off = 0; off < total_bytes;) {
+            if (cancel.is_requested()) return false;
+            const std::size_t take = std::min(k_restore_chunk_bytes, total_bytes - off);
+            unpin_guard.dma_started = true;
+            if (!read_chunk(off, take, slot_ptr + off, true, stream)) {
+                return false;
+            }
+            off += take;
         }
-        if (ev_it == events_.end()) {
-            cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
-            ev.record(stream);
-            events_[id] = std::move(ev);
-        } else {
-            ev_it->second.record(stream);
-        }
+        if (cancel.is_requested()) return false;
+
+        lock.lock();
+        if (cancel.is_requested()) return false;
+        record_event_locked(id, stream);
         slab_.touch(id);
+        pin_guard.reset();
+        unpin_guard.committed = true;
+        pin_cv_.notify_all();
         return true;
     }
 
     void remove(uint64_t id) override {
-        std::lock_guard lock(mu_);
+        std::unique_lock lock(mu_);
         if (is_spill_id(id)) {
             if (spill_tier_) spill_tier_->remove(unwrap_spill_id(id));
             return;
         }
+        pin_cv_.wait(lock, [&] { return slab_.pin_count(id) == 0; });
         if (auto it = events_.find(id); it != events_.end()) {
-            cuda::drain_teardown(it->second);
+            for (auto& ev : it->second) cuda::drain_teardown(ev);
             events_.erase(it);
         }
         if (slab_.free(id).has_value()) evicted_ids_.push_back(id);
     }
 
     void clear(TierMask mask = TierMask::all) override {
-        std::lock_guard lock(mu_);
+        std::unique_lock lock(mu_);
         if (has_tier(mask, TierMask::l2_ram)) {
-            for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
+            pin_cv_.wait(lock, [&] { return !slab_.has_pinned_slots(); });
+            for (auto& [id, evs] : events_) {
+                for (auto& ev : evs) cuda::drain_teardown(ev);
+            }
             events_.clear();
             for (const SlabEvicted& ev : slab_.clear()) evicted_ids_.push_back(ev.id);
         }
@@ -300,7 +377,8 @@ class HostRam final : public Store {
         for (const SlabAllocation& a : slab_.list_mru()) {
             if (!a.meta) continue;
             if (auto it = events_.find(a.id); it != events_.end()) {
-                cuda::sync_download(it->second);
+                for (auto& ev : it->second) cuda::sync_download(ev);
+                it->second.clear();
             }
             const std::span<const std::byte> slice(pinned_.data() + a.offset_bytes,
                                                    a.payload_bytes);
@@ -325,16 +403,43 @@ class HostRam final : public Store {
     }
 
   private:
+    struct SlabSlotGuard {
+        Slab& slab;
+        uint64_t slot_id = 0;
+        Stream stream = nullptr;
+        bool dma_started = false;
+        ~SlabSlotGuard() noexcept {
+            if (slot_id != 0) {
+                if (dma_started) cuda::drain_teardown(stream);
+                (void)slab.free(slot_id);
+            }
+        }
+    };
+
+    void record_event_locked(uint64_t id, Stream stream) {
+        auto& evs = events_[id];
+        std::erase_if(evs, [](const cuda::Event& ev) noexcept {
+            const cudaError_t q = cudaEventQuery(ev.get());
+            if (q == cudaSuccess) return true;
+            if (q != cudaErrorNotReady) (void)cudaGetLastError();
+            return false;
+        });
+        cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
+        ev.record(stream);
+        evs.push_back(std::move(ev));
+    }
+
     void drain_and_spill_locked(const std::vector<SlabEvicted>& evicted,
                                 uint64_t disk_protected = 0) {
         for (const SlabEvicted& ev : evicted) {
             evicted_ids_.push_back(ev.id);
             if (auto it = events_.find(ev.id); it != events_.end()) {
-                cuda::drain_teardown(it->second);
+                for (auto& e : it->second) cuda::drain_teardown(e);
                 events_.erase(it);
             }
             if (!ev.superseded) {
-                perf::state().note("tier_lru_evict", "host KV parking evicted LRU conversation");
+                perf::state().note("tier_lru_evict", "host KV parking evicted LRU conversation",
+                                   perf::NoteSeverity::info);
                 if (spill_tier_ && ev.meta) {
                     const std::span<const std::byte> slice(pinned_.data() + ev.offset_bytes,
                                                            ev.payload_bytes);
@@ -345,9 +450,10 @@ class HostRam final : public Store {
     }
 
     mutable std::mutex mu_;
+    std::condition_variable pin_cv_;
     cuda::PinnedHost pinned_;
     Slab slab_;
-    std::unordered_map<uint64_t, cuda::Event> events_;
+    std::unordered_map<uint64_t, std::vector<cuda::Event>> events_;
     std::unique_ptr<Store> spill_tier_;
     std::vector<uint64_t> evicted_ids_;
 };
@@ -356,8 +462,7 @@ class HostRam final : public Store {
 
 cuda::PinnedHost pin_host(std::size_t budget_bytes) {
     std::string pin_err;
-    auto pinned =
-        cuda::try_pin(budget_bytes, cuda::k_default_pin_headroom_bytes, &pin_err, nullptr);
+    auto pinned = cuda::try_pin(budget_bytes, os::host_pin_headroom_bytes(), &pin_err, nullptr);
     if (!pinned) {
         std::string msg = "tier::HostRam: failed to allocate " + std::to_string(budget_bytes) +
                           " bytes within RAM budget";

@@ -61,6 +61,8 @@ RAW_SM_DISPATCH_ALLOWED_FILES = {
     "src/kernels/blas/blas.cpp",
 }
 RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
+RAW_MEM_GET_INFO_ALLOWED_FILES = {"src/gpu/device.cpp"}
+RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("src/core/",)
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/edit/edit.h": 1,
@@ -181,6 +183,7 @@ CUDA_SIG_SKIP = frozenset(
     }
 )
 RAW_HOST_PIN_RE = re.compile(r"\b(cudaHostAlloc|cudaMallocHost)\s*\(")
+RAW_MEM_GET_INFO_RE = re.compile(r"\b(cudaMemGetInfo|cuMemGetInfo)\s*\(")
 STICKY_CUDA_ERR_RE = re.compile(r"(?:!=\s*cudaSuccess\b|\bcudaSuccess\s*!=)")
 LT_HEURISTIC_RE = re.compile(r"\bcublasLtMatmulAlgoGetHeuristic\s*\(")
 HOT_GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
@@ -278,6 +281,12 @@ GRAPH_TELEMETRY_TOKENS = (
 PINNED_REF_HINT_RE = re.compile(r"\b(?:pinned|stage_\w*|in_host|out_host|host_buf|step_io)\b", re.IGNORECASE)
 SET_SLOT_PAGES_OVERRIDE_RE = re.compile(r"\bset_slot_pages\s*\([^)]*\)\s*override\b")
 COPY_KV_PAGES_OVERRIDE_RE = re.compile(r"\bcopy_kv_pages\s*\([^)]*\)\s*override\b")
+GRAPH_FALLBACK_CHECK_RE = re.compile(r"\bGraphReplay::fallback\b")
+REGISTER_FACTORY_RE = re.compile(r"\bregister_factory\s*\(")
+INIT_PERF_GATES_CALL_RE = re.compile(r"\binit_perf_gates\s*\(")
+L2_HINTS_HIT_RE = re.compile(r"\bl2_hints\s*\.\s*hit\s*\(")
+PREFILL_GEMM_PIN_HIT_RE = re.compile(r"\bprefill_gemm_pin\s*\.\s*hit\s*\(")
+MOE_MMA_HIT_RE = re.compile(r"\bmoe_mma\s*\.\s*hit\s*\(")
 
 NEG_CAP_TERM_RE = re.compile(
     r"!\s*(?:"
@@ -1134,34 +1143,44 @@ def find_model_fastpath_hazards(
     norm_rel = rel.replace("\\", "/")
     path_rel = PurePosixPath(norm_rel)
     parts = path_rel.parts
-    if not (len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common"):
+    if len(parts) < 4 or parts[0:2] != ("src", "models"):
         return []
     fname = path_rel.name
-    if path_rel.suffix != ".cpp":
+    family_cpp = parts[2] != "common" and path_rel.suffix == ".cpp"
+    shared_stage = norm_rel == "src/models/common/stage.h"
+    if not family_cpp and not shared_stage:
         return []
 
     findings: list[Finding] = []
-
-    # 1. host-embed-skip-trymap: load*.cpp pins host embeddings without trying UVA cuda::try_map() first
-    if fname.startswith("load"):
-        has_eoh = bool(re.search(r"\bembed_on_host\b", masked))
-        has_trymap = bool(re.search(r"\btry_map\s*\(", masked))
-        if has_eoh and not has_trymap:
-            pin_m = re.search(r"\btry_pin\s*\(", masked)
-            if pin_m is not None:
-                ln = masked.count("\n", 0, pin_m.start()) + 1
-                if not is_allowed(raw_lines, ln - 1):
-                    findings.append(
-                        Finding(
-                            rel,
-                            ln,
-                            "host-embed-skip-trymap",
-                            "host embedding load uses try_pin() without attempting UVA cuda::try_map() first; "
-                            "try_map() avoids embed_on_host=true and preserves device drafts / mega-graphs",
-                        )
-                    )
-
     host_funcs = index_host_functions(masked)
+
+    # Check each embedding owner independently. A PLE or expert pin is unrelated.
+    if shared_stage or fname.startswith("load"):
+        for fn in host_funcs:
+            body = masked[fn.body_start : fn.body_end]
+            if not re.search(r"\b(?:embed_on_host|embed_pinned)\b", body):
+                continue
+            if re.search(r"\bupload_host_embedding\s*\(", body) and not re.search(
+                r"\bembed_pinned\b|\bembed_on_host\b(?!\s*=\s*false\b)", body
+            ):
+                continue
+            pin = re.search(r"\btry_pin\s*\(", body)
+            if pin is None or re.search(r"\btry_map\s*\(", body[: pin.start()]):
+                continue
+            ln = fn.start_line + body.count("\n", 0, pin.start())
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "host-embed-skip-trymap",
+                        "host embedding load uses try_pin() without attempting UVA cuda::try_map() first; "
+                        "try_map() avoids embed_on_host=true and preserves device drafts / mega-graphs",
+                    )
+                )
+    if shared_stage:
+        return findings
+
     cf_lines = comment_free.split("\n")
 
     is_model_hot = (len(parts) == 4 and fname in MODEL_HOT_BASENAMES) or (
@@ -1288,6 +1307,29 @@ def find_model_fastpath_hazards(
                     )
                 )
 
+    if norm_rel.startswith("src/models/") and norm_rel != "src/models/common/graph.h":
+        for m in GRAPH_FALLBACK_CHECK_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            line_text = cf_lines[ln - 1] if ln - 1 < len(cf_lines) else ""
+            if re.search(r"\breturn\b", line_text):
+                continue
+            fn = _enclosing_host_func(host_funcs, m.start())
+            lo = max((fn.start_line - 1) if fn else 0, ln - 4)
+            hi = min(len(cf_lines), fn.end_line if fn else len(cf_lines), ln + 12)
+            window = "\n".join(cf_lines[lo:hi])
+            has_note = bool(re.search(r"\b(?:perf::state\(\)|ps)\s*\.\s*note\s*\(", window))
+            if not has_note:
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "silent-graph-fallback",
+                        "GraphReplay::fallback branch without perf::state().note(...) telemetry",
+                    )
+                )
+
     return findings
 
 
@@ -1335,6 +1377,28 @@ def find_family_tree_hazards(
                     ln = mk.count("\n", 0, m.start()) + 1
                     if not is_allowed(raw, ln - 1):
                         findings.append(Finding(r, ln, rule, msg_fn(m)))
+
+        if REGISTER_FACTORY_RE.search(fam_masked):
+            has_init_all = bool(INIT_PERF_GATES_CALL_RE.search(fam_masked))
+            has_explicit = (
+                bool(L2_HINTS_HIT_RE.search(fam_masked))
+                and bool(PREFILL_GEMM_PIN_HIT_RE.search(fam_masked))
+                and bool(MOE_MMA_HIT_RE.search(fam_masked))
+            )
+            if not (has_init_all or has_explicit):
+                target_rel = next(
+                    (r for r in sorted(rels) if REGISTER_FACTORY_RE.search(masked_by_file[r])),
+                    sorted(rels)[0],
+                )
+                findings.append(
+                    Finding(
+                        target_rel,
+                        1,
+                        "missing-family-perf-gates",
+                        f"model family '{fam}' must initialize l2_hints, prefill_gemm_pin, and moe_mma "
+                        "(call init_perf_gates() in runtime constructor)",
+                    )
+                )
     return findings
 
 
@@ -1598,6 +1662,19 @@ def scan_file(
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
         if rel not in RAW_HOST_PIN_ALLOWED_FILES and (m := RAW_HOST_PIN_RE.search(code)):
             out.append(Finding(rel, ln, "raw-host-pin", f"{m.group(1)}() bypasses cuda::PinnedHost/MappedHost budget/headroom"))
+        if (
+            rel not in RAW_MEM_GET_INFO_ALLOWED_FILES
+            and not rel.startswith(RAW_MEM_GET_INFO_ALLOWED_PREFIXES)
+            and (m := RAW_MEM_GET_INFO_RE.search(code))
+        ):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-mem-get-info",
+                    f"{m.group(1)}() bypasses core::capacity / Ledger / gpu::device VRAM observation",
+                )
+            )
         if STICKY_CUDA_ERR_RE.search(code) and not has_sticky_clear(lines, idx):
             out.append(Finding(rel, ln, "sticky-cuda-error", "!= cudaSuccess without cudaGetLastError() within 8 lines leaks sticky CUDA error"))
         if is_hot:
@@ -1617,7 +1694,7 @@ def scan_file(
             if not has_nearby(lines, idx, ("ram_available_bytes", "ram_total_bytes", "host_mem_info", "budget", "try_pin", "try_map"), 25):
                 out.append(Finding(rel, ln, "unbounded-pin", "Pinned/mapped host alloc without host-RAM budget check or cuda::try_pin()"))
         if is_pin and has_zero_headroom_pin(code):
-            out.append(Finding(rel, ln, "zero-headroom-pin", "PinnedHost/try_pin/try_map with 0 headroom (use cuda::k_default_pin_headroom_bytes)"))
+            out.append(Finding(rel, ln, "zero-headroom-pin", "PinnedHost/try_pin/try_map with 0 headroom (use os::host_pin_headroom_bytes())"))
         if not rel.startswith("src/core/os/") and WIN32_NARROW_IO_RE.search(code):
             out.append(Finding(rel, ln, "win32-narrow-fopen-or-rename", "use os::open_file_write() / os::atomic_replace() instead of raw fopen/fs::rename"))
         if is_hot and (m := OPT_DATA_MEMCPY_RE.search(code)):

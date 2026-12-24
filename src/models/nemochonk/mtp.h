@@ -189,7 +189,8 @@ class MtpDrafter final : public draft::Drafter {
                            Stream stream);
     void emit_batch_head(nn::Ctx& c, int exec_slots, int step_idx,
                          nn::Tensor<const __nv_bfloat16> h_final, bool stochastic,
-                         bool use_pruned_argmax, const weights::Dense* lm_head_override) const;
+                         bool use_pruned_argmax, const weights::Dense* lm_head_override,
+                         int pruned_vocab_limit = 0) const;
     void emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int step_idx,
                          const int32_t* tok_dev, const __nv_bfloat16* host_emb_dev,
                          const __nv_bfloat16* h_in_dev, const kernels::SlotInput* slots_dev,

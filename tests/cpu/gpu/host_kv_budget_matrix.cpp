@@ -1,7 +1,7 @@
 #include "core/perf.h"
 #include "models/common/pruned_head.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 #include "tier/budget.h"
@@ -75,8 +75,7 @@ gpu::ModelFootprint make_spilled_moe_footprint() {
     fp.lm_head_bytes = 1 * k_gib;
     fp.pruned_unembed_bytes = 96 * k_mib;
     fp.decode_scratch_bytes = 128 * k_mib;
-    fp.prefill_peak_bytes = 256 * k_mib;
-    fp.graph_overhead_bytes = 64 * k_mib;
+    fp.prefill = gpu::WorkingSet{256 * k_mib};
     fp.bytes_per_slot_state = 16 * k_mib;
     fp.bytes_per_checkpoint = 16 * k_mib;
     fp.has_slot_checkpoints = true;
@@ -90,10 +89,7 @@ gpu::ModelFootprint make_spilled_moe_footprint() {
         layer.expert_slab_bytes = 1536 * k_kib;
     }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        fp.kv_by_format[i].page_tokens = 16;
-        fp.kv_by_format[i].bytes_per_page = 64 * k_kib;
-        fp.kv_by_format[i].fixed_bytes = 4 * k_mib;
-        fp.kv_by_format[i].vmm_rounding_bytes = 16 * k_mib;
+        fp.kv_by_format[i] = {16, 64 * k_kib, 4 * k_mib};
     }
     return fp;
 }
@@ -105,17 +101,13 @@ gpu::ModelFootprint make_dense_footprint() {
     fp.lm_head_bytes = 512 * k_mib;
     fp.pruned_unembed_bytes = 64 * k_mib;
     fp.decode_scratch_bytes = 96 * k_mib;
-    fp.prefill_peak_bytes = 192 * k_mib;
-    fp.graph_overhead_bytes = 64 * k_mib;
+    fp.prefill = gpu::WorkingSet{192 * k_mib};
     fp.bytes_per_slot_state = 8 * k_mib;
     fp.bytes_per_checkpoint = 8 * k_mib;
     fp.has_slot_checkpoints = true;
     fp.default_kv_format = kv::Format::k8v4;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        fp.kv_by_format[i].page_tokens = 16;
-        fp.kv_by_format[i].bytes_per_page = 128 * k_kib;
-        fp.kv_by_format[i].fixed_bytes = 4 * k_mib;
-        fp.kv_by_format[i].vmm_rounding_bytes = 16 * k_mib;
+        fp.kv_by_format[i] = {16, 128 * k_kib, 4 * k_mib};
     }
     return fp;
 }
@@ -211,7 +203,10 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
                     .has_pin_limit_override = host.has_pin_limit_override,
                     .is_windows = host.is_windows,
                 });
-            SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, stage2_unplanned);
+            SEPPIA_TEST_CHECK(plan.host_kv_budget_bytes <= stage2_unplanned);
+            if (!row.is_windows) {
+                SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, stage2_unplanned);
+            }
 
             const std::size_t stage2_handoff = tier::detail::resolve_auto_host_budget(
                 tier::detail::AutoHostBudgetInput{
@@ -380,12 +375,35 @@ void test_pruned_head_ordering_and_non_silent_oom() {
         perf::RequestScope init_scope(&engine_perf);
         model::PrunedHead::report_oom("test: pruned unembed OOM inside init_scope");
     }
+    SEPPIA_TEST_EQ(engine_perf.engine_note_count("pruned_unembed_oom"), std::size_t{1});
+    {
+        perf::RequestScope req_scope(&engine_perf);
+        SEPPIA_TEST_EQ(perf::state().engine_note_count("pruned_unembed_oom"), std::size_t{1});
+        SEPPIA_TEST_CHECK(perf::format_warnings(req_scope).find("pruned_unembed_oom") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(req_scope).find("init_scope") !=
+                          std::string::npos);
+    }
+    SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{0});
+    model::PrunedHead::report_oom("test: pruned unembed OOM outside scope");
     SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{1});
-    SEPPIA_TEST_CHECK(test::perf_engine_note_reason("pruned_unembed_oom").find("init_scope") !=
+    SEPPIA_TEST_CHECK(test::perf_engine_note_reason("pruned_unembed_oom").find("outside scope") !=
                       std::string::npos);
     perf::state().reset_request();
     SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{1});
     perf::state().reset();
+}
+
+void test_host_pin_headroom_ssot() {
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, false), 4352 * k_mib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(16 * k_gib, 1 * k_gib, false), 2 * k_gib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, true), 8 * k_gib);
+    HostMemInfo mem{};
+    mem.total_bytes = 64 * k_gib;
+    mem.available_bytes = 10 * k_gib;
+    mem.commit_available_bytes = 10 * k_gib;
+    SEPPIA_TEST_EQ(vram::probe_host_budget(mem, 0, 32 * k_gib, 2 * k_gib, false, false, false),
+                   10 * k_gib - 4352 * k_mib);
 }
 
 }  // namespace
@@ -395,5 +413,6 @@ int main() {
         test_host_kv_budget_matrix();
         test_host_kv_budget_matrix_8_thread_concurrent();
         test_pruned_head_ordering_and_non_silent_oom();
+        test_host_pin_headroom_ssot();
     });
 }

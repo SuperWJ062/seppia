@@ -29,11 +29,14 @@ namespace seppia::engine {
 
 using ClockFn = std::function<std::chrono::steady_clock::time_point()>;
 
+enum class WorkerRole { parking, serving };
+
 struct LoopHostOps {
-    std::function<void()> on_worker_start;
+    std::function<void(WorkerRole)> on_worker_start;
     std::function<void()> on_worker_stop;
     std::function<void()> drain_stream;
     std::function<void()> fence_park_reads;
+    std::function<bool()> is_device_fatal;
     std::function<std::pair<std::size_t, std::size_t>()> query_vram_bytes;
     std::function<bool(const tier::Entry& entry, std::span<const int32_t> page_ids,
                        std::optional<models::SlotRef> state_slot, uint64_t protected_id,
@@ -44,15 +47,22 @@ struct LoopHostOps {
                        std::vector<std::byte>& out_blob)>
         snapshot_pages_to_bytes;
     std::function<bool(uint64_t store_id, std::span<const int32_t> page_ids,
-                       std::optional<models::SlotRef> state_slot)>
+                       std::optional<models::SlotRef> state_slot, CancelToken cancel)>
         restore_pages;
 };
+
+inline constexpr int k_idle_vmm_reclaim_disabled = -1;
+
+constexpr int resolve_idle_vmm_reclaim_ms(int option_ms) noexcept {
+    return option_ms <= 0 ? k_idle_vmm_reclaim_disabled : option_ms;
+}
 
 struct LoopConfig {
     int prefill_chunk_tokens = 2048;
     int min_park_tokens = 256;
     int itl_target_ms = 0;
     int idle_vmm_reclaim_ms = 60000;
+    std::size_t vram_floor_bytes = 0;
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     draft::SpecPolicyConfig spec_policy{};
@@ -95,8 +105,19 @@ class Loop {
 
     void clear_caches(tier::TierMask mask = tier::TierMask::all);
     std::size_t force_park_to_disk();
+    bool set_max_active_slots(int max_slots) noexcept;
+    int max_active_slots() const noexcept {  // dead-wiring-ok: test-hook
+        return max_active_slots_.load(std::memory_order_acquire);
+    }
+    bool is_healthy() const noexcept {
+        return !fatal_device_error_.load(std::memory_order_acquire);
+    }
 
+    int waiting_requests() const noexcept {
+        return waiting_count_.load(std::memory_order_acquire);
+    }
     LoopStats stats() const;
+    std::vector<LayerResidency> layer_residency() const;
     const KvPool& kv_pool() const noexcept { return kv_pool_; }
 
   private:
@@ -108,6 +129,7 @@ class Loop {
         std::array<int, 4> checkpoint_splits{0, 0, 0, 0};
         int checkpoint_split_count = 0;
         uint64_t tenant_ns = 0;
+        bool cache_parkable = true;
         int max_new_tokens = 0;
         Sampling sampling{};
         std::vector<int32_t> forced_owned;
@@ -122,6 +144,7 @@ class Loop {
         uint64_t rng_counter = 0;
         std::vector<int32_t> committed_gen;
         bool billing_frozen = false;
+        bool has_restore_miss = false;
         bool prefill_notified = false;
         bool is_warm_only = false;
         bool is_resumed = false;
@@ -135,6 +158,7 @@ class Loop {
         bool done = false;
         std::exception_ptr error;
         WarmStats warm_stats{};
+        bool cache_prompt = true;
     };
 
     struct ActiveReq {
@@ -196,16 +220,23 @@ class Loop {
         Loop& loop;
         int32_t slot_id = -1;
         bool spec_bound = false;
+        uint64_t restore_order = 0;
         void release() noexcept { slot_id = -1; }
-        ~AdmitSlotGuard() noexcept {
+        ~AdmitSlotGuard() noexcept { discard(); }
+        void discard() noexcept {
             if (slot_id < 0) return;
-            loop.invalidate_pending_batch_draft_slot(slot_id);
-            if (spec_bound) loop.spec_gate_.release_slot(slot_id);
             try {
-                loop.kv_pool_.release_slot(slot_id);
+                if (restore_order && !loop.kv_pool_.release_admission(slot_id, restore_order)) {
+                    release();
+                    return;
+                }
+                loop.invalidate_pending_batch_draft_slot(slot_id);
+                if (spec_bound) loop.spec_gate_.release_slot(slot_id);
+                if (!restore_order) loop.kv_pool_.release_slot(slot_id);
             } catch (...) {
             }
             loop.reset_slot_and_drafter(slot_id);
+            release();
         }
     };
 
@@ -257,9 +288,12 @@ class Loop {
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
     int sync_shrink_kv_pages(int desired_pages, bool park_before_evict = false,
-                             uint64_t protected_id = 0);
+                             uint64_t protected_id = 0, bool force_evict_unparked = false);
+    void reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs);
+    KvEvictPolicy ensure_kv_capacity(int need_pages, uint64_t protected_id = 0);
     int effective_prefill_chunk_tokens() const noexcept;
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
+    void restore_expert_cache(int mapped_pages);
     void maybe_reclaim_idle_vmm(bool force_now);
     struct LiveRateWindow {
         static constexpr int k_cap = 16;
@@ -309,6 +343,8 @@ class Loop {
     void clear_live_decode() noexcept;
     void refresh_elastic_cache_gauges() noexcept;
     void worker_main() noexcept;
+    void handle_worker_exception(std::exception_ptr ep, bool known_fatal) noexcept;
+    bool check_device_fatal_noexcept() const noexcept;
     void worker_tick();
     void handle_control_cmds();
     void try_admit_waiting();
@@ -379,7 +415,8 @@ class Loop {
     int park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
                              std::span<const tier::ImageDigest> image_digests, uint64_t eff_tenant,
                              int highest_saved_split, int prompt_tokens, bool warmed_prefix,
-                             uint64_t protected_id = 0, bool skip_live_checkpoint = false);
+                             uint64_t protected_id = 0, bool skip_live_checkpoint = false,
+                             bool allow_active_state = true);
     void park_evicted_checkpoint(const KvEvictedCheckpoint& evicted);
     bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
     std::size_t run_force_park_on_worker();
@@ -437,11 +474,12 @@ class Loop {
 
     std::atomic<int> waiting_count_{0};
     std::atomic<int> active_request_count_{0};
+    std::atomic<int> max_active_slots_{1};
+    std::atomic<bool> fatal_device_error_{false};
     std::atomic<int> used_ctx_tokens_{0};
-    std::atomic<int> moe_cache_live_slots_{0};
-    std::atomic<int> moe_cache_max_slots_{0};
-    std::atomic<uint64_t> kv_vmm_committed_bytes_{0};
-    std::atomic<uint64_t> kv_vmm_reserved_bytes_{0};
+    mutable std::mutex gauges_mu_;
+    models::ElasticCacheState cache_state_{};
+    models::KvMemoryStats kv_memory_{};
     std::atomic<uint64_t> live_prefill_tok_s_bits_{0};
     std::atomic<uint64_t> live_decode_tok_s_bits_{0};
     std::thread worker_;

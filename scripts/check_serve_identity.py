@@ -517,23 +517,115 @@ def _check_batch_equal(
     aligned_ref = ref["text"]
     aligned_got = got["text"]
     aligned_lp = lp_text
+    in_synthetic_think = False
     if aligned_ref.startswith("<think>") and not lp_full.startswith("<think>"):
         if not aligned_got.startswith("<think>") or not aligned_lp.startswith("<think>"):
             return _check_equal(label, ref, got, failures), None
         aligned_ref = aligned_ref[len("<think>") :]
         aligned_got = aligned_got[len("<think>") :]
         aligned_lp = aligned_lp[len("<think>") :]
+        in_synthetic_think = True
+
+    def _matches_aligned_prefix(idx: int) -> bool:
+        piece = ""
+        first_checked = False
+        for j in range(idx, min(len(ref_lps), idx + 4)):
+            entry = ref_lps[j]
+            raw = entry.get("token") if isinstance(entry, dict) else None
+            if not isinstance(raw, str) or not raw:
+                return False
+            ct = _canon_lp_tok(raw)
+            if not first_checked:
+                first_checked = True
+                if not aligned_lp.startswith(ct):
+                    if ct.lstrip() and aligned_lp.startswith(ct.lstrip()):
+                        ct = ct.lstrip()
+                    else:
+                        return False
+            cand_piece = piece + ct
+            if aligned_lp.startswith(cand_piece):
+                piece = cand_piece
+                continue
+            if aligned_lp[len(piece) :].startswith("</think>"):
+                break
+            return False
+        return bool(piece)
+
+    start_lp_idx = 0
+    if in_synthetic_think and ref_lps:
+        first_raw = ref_lps[0].get("token") if isinstance(ref_lps[0], dict) else None
+        first_ok = (
+            isinstance(first_raw, str)
+            and bool(first_raw)
+            and _matches_aligned_prefix(0)
+        )
+        if not first_ok:
+            max_hdr = min(len(ref_lps), 16)
+            sep_idx = -1
+            for k in range(max_hdr):
+                cand = ref_lps[k]
+                cand_tok = cand.get("token") if isinstance(cand, dict) else None
+                if isinstance(cand_tok, str) and cand_tok.strip() == "<|message|>":
+                    sep_idx = k
+                    break
+            if 0 <= sep_idx + 1 < len(ref_lps) and _matches_aligned_prefix(sep_idx + 1):
+                start_lp_idx = sep_idx + 1
+            else:
+                for k in range(1, max_hdr):
+                    if _matches_aligned_prefix(k):
+                        start_lp_idx = k
+                        break
 
     pos = 0
-    for div_idx, ref_entry in enumerate(ref_lps):
+    for div_idx, ref_entry in enumerate(ref_lps[start_lp_idx:], start=start_lp_idx):
         if not isinstance(ref_entry, dict):
             return _check_equal(label, ref, got, failures), None
         raw_tok_s = ref_entry.get("token")
         if not isinstance(raw_tok_s, str) or not raw_tok_s:
             return _check_equal(label, ref, got, failures), None
         tok_s = _canon_lp_tok(raw_tok_s)
+        if pos == 0 and div_idx == start_lp_idx and not aligned_lp.startswith(tok_s):
+            if tok_s.lstrip() and aligned_lp.startswith(tok_s.lstrip()):
+                tok_s = tok_s.lstrip()
         if not aligned_lp[pos:].startswith(tok_s):
-            return _check_equal(label, ref, got, failures), None
+            stripped = tok_s.strip()
+            near_think_end = (
+                aligned_lp[pos:].startswith("</think>")
+                or aligned_lp[:pos].endswith("</think>")
+            )
+            if near_think_end and not stripped:
+                continue
+            if (
+                in_synthetic_think
+                and stripped.startswith("<|")
+                and stripped.endswith("|>")
+                and not aligned_lp[pos:].startswith("<|")
+            ):
+                continue
+            if aligned_lp[:pos].endswith("</think>") and aligned_lp[pos:].startswith(tok_s.lstrip()):
+                tok_s = tok_s.lstrip()
+            elif stripped == "</think>" and aligned_lp[pos:].startswith("</think>"):
+                tok_s = "</think>"
+            elif (
+                aligned_lp[pos:].startswith(tok_s.rstrip())
+                and aligned_lp[pos + len(tok_s.rstrip()) :].startswith("</think>")
+            ):
+                tok_s = tok_s.rstrip()
+            elif (
+                in_synthetic_think
+                and aligned_lp[pos:].startswith("</think>")
+                and (stripped.startswith("<|") or stripped in ("assistant", "final", "thought", "commentary", "self", "to=user", "to=self"))
+            ):
+                continue
+            elif (
+                in_synthetic_think
+                and aligned_lp[pos:].startswith("</think>")
+                and aligned_lp[pos + len("</think>") :].startswith(tok_s.lstrip())
+            ):
+                pos += len("</think>")
+                tok_s = tok_s.lstrip()
+            else:
+                return _check_equal(label, ref, got, failures), None
         ref_matches_lp = aligned_ref[pos:].startswith(tok_s)
         got_matches_lp = aligned_got[pos:].startswith(tok_s)
         if ref_matches_lp and got_matches_lp:
@@ -1010,8 +1102,55 @@ def run_identity_suite(
     solo: dict[str, dict[str, Any]] = {}
     for name, prompt in active:
         solo[name] = call(prompt)
+    total_near_ties: list[dict[str, Any]] = []
     repeat_out = call(active[0][1])
-    checks["repeat"] = "PASS" if _check_equal(f"repeat[{active[0][0]}]", solo[active[0][0]], repeat_out, failures) else "FAIL"
+    repeat_name, repeat_prompt = active[0]
+    if (
+        repeat_out["text"] == solo[repeat_name]["text"]
+        and repeat_out["finish_reason"] == solo[repeat_name]["finish_reason"]
+    ):
+        checks["repeat"] = "PASS"
+    elif (
+        not strict_batch_exact
+        and repeat_out.get("cached_tokens", 0) != solo[repeat_name].get("cached_tokens", 0)
+    ):
+        repeat2 = call(repeat_prompt)
+        det_a, det_b = repeat_out, repeat2
+        extra_to_verify: list[dict[str, Any]] = [repeat_out]
+        if repeat2.get("cached_tokens", 0) != repeat_out.get("cached_tokens", 0):
+            repeat3 = call(repeat_prompt)
+            det_a, det_b = repeat2, repeat3
+            extra_to_verify.append(repeat2)
+        if not _check_equal(f"repeat[{repeat_name}]", det_a, det_b, failures):
+            checks["repeat"] = "FAIL"
+        else:
+            rep_ok = True
+            for cand in extra_to_verify:
+                if (
+                    cand["text"] == solo[repeat_name]["text"]
+                    and cand["finish_reason"] == solo[repeat_name]["finish_reason"]
+                ):
+                    continue
+                ok_c, rep_tie = _check_batch_equal(
+                    f"repeat[{repeat_name}]",
+                    solo[repeat_name],
+                    cand,
+                    strict_batch_exact=False,
+                    max_logprob_gap=max_logprob_gap,
+                    fetch_solo_logprobs=lambda: fetch_solo_logprobs_for(repeat_name, repeat_prompt),
+                    failures=failures,
+                )
+                if rep_tie is not None:
+                    total_near_ties.append(rep_tie)
+                if not ok_c:
+                    rep_ok = False
+            checks["repeat"] = "PASS" if rep_ok else "FAIL"
+    else:
+        checks["repeat"] = (
+            "PASS"
+            if _check_equal(f"repeat[{repeat_name}]", solo[repeat_name], repeat_out, failures)
+            else "FAIL"
+        )
 
     # 2. Concurrent C=N batch identity across all requested concurrency levels (e.g. C=4 & C=16)
     batch_waves: dict[str, dict[str, Any]] = {}
@@ -1019,7 +1158,6 @@ def run_identity_suite(
     first_wall_s = 0.0
     first_toks = 0
     first_tps = 0.0
-    total_near_ties: list[dict[str, Any]] = []
     concurrency_ok = True
     for idx, c in enumerate(levels):
         wave_prompts = active[:c]

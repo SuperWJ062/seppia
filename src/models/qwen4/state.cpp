@@ -10,6 +10,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 
@@ -70,7 +71,7 @@ std::size_t Qwen4Runtime::measure_spec_verify_row_bytes() const noexcept {
 
 BatchSpec Qwen4Runtime::batch_spec() const noexcept {
     BatchSpec s{};
-    const bool has_rec = state_->num_gdn > 0 || state_->has_ple;
+    const bool has_rec = state_->num_gdn > 0 || state_->has_ple || kv::is_sealed(state_->kv_fmt);
     s.branch_mode = has_rec ? BranchMode::checkpointed : BranchMode::any_page;
     s.page_tokens = kernels::attn::k_kv_page_tokens;
     s.min_prefix_align_tokens = kernels::attn::k_kv_page_tokens;
@@ -569,13 +570,23 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
         populate_gdn_commit_descs();
     }
 
+    if (state_->has_ple) {
+        const PleParams& pp = weights_->ple_table.params();
+        state_->batch_ple_row_ids.assign(
+            static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(std::max(1, pp.n_heads)),
+            0);
+    } else {
+        state_->batch_ple_row_ids.clear();
+    }
+
     state_->host_slot_pages.assign(static_cast<std::size_t>(slots), {});
     state_->host_slot_ple_prev.assign(static_cast<std::size_t>(total_slots), {});
     for (auto& p : state_->host_slot_ple_prev) p.fill(-1);
     state_->host_slot_pos.assign(static_cast<std::size_t>(total_slots), 0);
     state_->rope_pos_delta.fill(0);
 
-    state_->batch_sampler.init(model_.vocab_size, slots, max_rows, 0.0f, max_rows, k_graph_top_k);
+    state_->batch_sampler.init(model_.vocab_size, slots, max_rows, stream_.get(), 0.0f, max_rows,
+                               k_graph_top_k);
 }
 
 void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
@@ -598,10 +609,11 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     init_pruned_unembed();
     allocate_state(total_ctx, init_ctx);
     allocate_batch_state(cfg);
+    ensure_mega_rollback_arena();
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
     kernels::dense::q8_1_prewarm_scratch(stream_.get());
-    state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     state_->batch_pool_initialized = true;
 }
 
@@ -611,23 +623,25 @@ int Qwen4Runtime::grow_kv_pages(int target_pages) {
     if (target_tokens > state_->mapped_ctx) {
         grow_kv_mapped(target_tokens);
     }
-    state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     return state_->mapped_kv_pages;
 }
 
 int Qwen4Runtime::shrink_kv_pages(int target_pages) {
-    const int min_pages = std::max(1, state_->init_mapped_ctx / kernels::attn::k_kv_page_tokens);
+    const int min_pages = math::ceil_div(state_->init_mapped_ctx, kernels::attn::k_kv_page_tokens);
     const int clamped = std::clamp(target_pages, min_pages, std::max(1, state_->max_kv_pages));
     const int target_tokens = clamped * kernels::attn::k_kv_page_tokens;
-    if (target_tokens < state_->mapped_ctx) {
+    if (target_tokens < state_->mapped_ctx ||
+        (target_tokens == state_->mapped_ctx && elastic_cache_state().is_degraded())) {
         shrink_kv_mapped(target_tokens);
     }
-    state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     return state_->mapped_kv_pages;
 }
 
 void Qwen4Runtime::reset_slot(int32_t slot_id) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots, "qwen4::reset_slot: invalid slot");
+    sync_pending_draft_prompt();
     Stream s = stream_.get();
     flush_pending_gdn_if_needed(s);
     for (int bank = 0; bank < 2; ++bank) {
@@ -844,6 +858,13 @@ void Qwen4Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
     }
 }
 
+void Qwen4Runtime::recover() {
+    sync_pending_draft_prompt();
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        weights_->spill_moe->recover(stream_.get());
+    }
+}
+
 SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                                   const uint32_t* bitmask_host,
                                                   int bitmask_stride_words) {
@@ -859,6 +880,28 @@ SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSam
             : state_->dev_logits;
     return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr, model_.vocab_size,
                                                       sampling, bitmask_host, bitmask_stride_words,
+                                                      stream_.get());
+}
+
+SlotSampleResult Qwen4Runtime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                                 int64_t logits_stride_elems, int row_idx,
+                                                 const SlotSampling& sampling,
+                                                 const uint32_t* bitmask_host,
+                                                 int bitmask_stride_words) {
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "qwen4::sample_logits_row: slot_id out of range");
+    const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
+    const int64_t stride =
+        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(model_.vocab_size);
+    SEPPIA_CHECK(base != nullptr && row_idx >= 0, "qwen4::sample_logits_row: invalid logits");
+    sync_pending_draft_prompt();
+    flush_pending_gdn_if_needed(stream_.get());
+    wait_step_in_consumed();
+    const float* logits_ptr =
+        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
+    return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr,
+                                                      static_cast<int>(stride), sampling,
+                                                      bitmask_host, bitmask_stride_words,
                                                       stream_.get());
 }
 
@@ -937,19 +980,67 @@ bool Qwen4Runtime::describe_page_segments(std::span<const int32_t> page_ids,
     return true;
 }
 
-std::size_t Qwen4Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                     std::optional<SlotRef> state_slot, void* dst_dev,
-                                     std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                     Stream aux_stream) {
-    return pack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, dst_dev, dst_cap_bytes,
-                              byte_offset, aux_stream);
+void Qwen4Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+    if (!state_slot.has_value()) return;
+    Stream s = stream != nullptr ? stream : stream_.get();
+    const int slot = resolve_phys_slot(*state_, *state_slot);
+    const std::size_t cb = static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
+    for (int g = 0; g < state_->num_gdn; ++g) {
+        const auto gi = static_cast<std::size_t>(g);
+        const std::size_t off =
+            static_cast<std::size_t>(slot) * static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+        CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[1][gi] + off, state_->gdn_conv[0][gi] + off,
+                                   cb, cudaMemcpyDeviceToDevice, s));
+    }
 }
 
-void Qwen4Runtime::unpack_pages(std::span<const int32_t> page_ids,
-                                std::optional<SlotRef> state_slot, const void* src_dev,
-                                std::size_t src_bytes, std::size_t byte_offset, Stream aux_stream) {
-    unpack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, src_dev, src_bytes,
-                         byte_offset, aux_stream);
+namespace {
+constexpr int32_t k_qwen4_slot_meta_magic = 0x51344D01;
+}
+
+std::vector<int32_t> Qwen4Runtime::pack_slot_metadata(SlotRef state_slot) const {
+    const int slot = resolve_phys_slot(*state_, state_slot);
+    const uint64_t delta_bits =
+        static_cast<uint64_t>(state_->rope_pos_delta[static_cast<std::size_t>(slot)]);
+    std::vector<int32_t> out;
+    out.reserve(4u + k_max_ple_ngram);
+    out.push_back(k_qwen4_slot_meta_magic);
+    out.push_back(static_cast<int32_t>(delta_bits & 0xFFFFFFFFULL));
+    out.push_back(static_cast<int32_t>((delta_bits >> 32) & 0xFFFFFFFFULL));
+    const bool has_ple_prev = static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size();
+    const std::size_t ple_count =
+        has_ple_prev ? state_->host_slot_ple_prev[static_cast<std::size_t>(slot)].size() : 0u;
+    out.push_back(static_cast<int32_t>(ple_count));
+    if (ple_count > 0) {
+        const auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot)];
+        out.insert(out.end(), prev.begin(), prev.end());
+    }
+    return out;
+}
+
+void Qwen4Runtime::unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+    if (metadata.size() < 4u || metadata[0] != k_qwen4_slot_meta_magic) return;
+    const int slot = resolve_phys_slot(*state_, state_slot);
+    const uint64_t lo = static_cast<uint32_t>(metadata[1]);
+    const uint64_t hi = static_cast<uint32_t>(metadata[2]);
+    state_->rope_pos_delta[static_cast<std::size_t>(slot)] =
+        static_cast<int64_t>(lo | (hi << 32));
+    const int32_t ple_count = metadata[3];
+    if (ple_count > 0 && static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size()) {
+        auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot)];
+        if (static_cast<std::size_t>(ple_count) <= prev.size() &&
+            metadata.size() >= 4u + static_cast<std::size_t>(ple_count)) {
+            prev.fill(-1);
+            for (int32_t i = 0; i < ple_count; ++i) {
+                prev[static_cast<std::size_t>(i)] = metadata[4u + static_cast<std::size_t>(i)];
+            }
+        }
+    }
+}
+
+std::size_t Qwen4Runtime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const {
+    return measure_vision_request(images, vision_.get());
 }
 
 }  // namespace seppia::models::qwen4

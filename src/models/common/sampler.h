@@ -19,10 +19,33 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <span>
 #include <vector>
 
 namespace seppia::models {
+
+class ModelRuntime;
+
+enum class WarmHead { greedy, dense, topk, masked };
+
+struct WarmBatch {
+    int slots;
+    int rows;
+    WarmHead head = WarmHead::greedy;
+    bool record_taps = false;
+    bool use_tree = false;
+    bool allow_graph = true;
+    int first_slot = 0;
+};
+
+void prepare_batch(ModelRuntime& runtime, WarmBatch batch);
+void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps,
+                    int first_slot = 0);
+void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, bool record_taps,
+                    bool use_tree);
+void prepare_solo(ModelRuntime& runtime, int rows,
+                  const std::function<void(std::span<const int32_t>)>& dispatch);
 
 inline constexpr int k_penalty_chunk_tokens = 1024;
 inline constexpr std::size_t k_penalty_align_bytes = 256;
@@ -146,8 +169,8 @@ class Sampler {
     static std::size_t per_slot_state_bytes(int vocab_size) noexcept;
     static std::size_t per_verify_row_bytes(int vocab_size) noexcept;
 
-    void init(int vocab_size, int max_slots, int max_rows, float default_softcap = 0.0f,
-              int pruned_max_m = kernels::head::pruned::k_max_rows,
+    void init(int vocab_size, int max_slots, int max_rows, Stream stream,
+              float default_softcap = 0.0f, int pruned_max_m = kernels::head::pruned::k_max_rows,
               int pruned_max_k = kernels::head::pruned::k_max_top_k);
 
     bool is_initialized() const noexcept { return vocab_size_ > 0 && max_slots_ > 0; }
@@ -212,6 +235,7 @@ class Sampler {
         std::size_t ring_head = 0;
     };
 
+    bool slot_uses_modifiers(const BatchRequest& req, int slot_idx) const noexcept;
     void commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream);
     uint32_t* slot_counts_dev(int slot_id) noexcept {
         return dev_penalty_counts_ + static_cast<std::size_t>(slot_id) *
@@ -263,6 +287,7 @@ class Sampler {
 
     std::vector<SlotPenalty> slot_penalties_;
     std::vector<TokenLogprob> host_logprobs_;
+    cuda::PinnedHost logprob_row_pinned_;
     std::vector<float> host_logprob_row_;
 };
 

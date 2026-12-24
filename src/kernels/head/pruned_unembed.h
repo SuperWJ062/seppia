@@ -122,18 +122,21 @@ constexpr bool supports_format(
     return false;
 }
 
+constexpr bool supports_layout(const weights::Dense& w) noexcept {
+    return w.rows > 0 && is_supported_cols(w.cols) && w.row_map == nullptr &&
+           supports_format(w.format, w.layout) &&
+           (w.format == weights::DenseFormat::nvfp4 || w.global_scale == 1.0f) &&
+           (w.format != weights::DenseFormat::int4 || w.group_elems == 128);
+}
+
 constexpr bool supports_weights(const weights::Dense& w) noexcept {
-    if (w.data == nullptr || w.rows <= 0 || !is_supported_cols(w.cols) ||
-        w.row_map != nullptr || !supports_format(w.format, w.layout)) {
-        return false;
-    }
+    if (w.data == nullptr || !supports_layout(w)) return false;
     const weights::FormatSpec spec = weights::dense_spec(w.format);
-    if (w.format != weights::DenseFormat::nvfp4 && w.global_scale != 1.0f) return false;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         return w.scales == nullptr;
     }
     if (w.format == weights::DenseFormat::int4) {
-        return w.scales != nullptr && w.group_elems == 128;
+        return w.scales != nullptr;
     }
     if (w.format == weights::DenseFormat::q8_0) {
         return true;
@@ -166,7 +169,11 @@ struct Index {
     int rows = 0;
     int cols = 0;
     int pass1_ctas = 0;
+    int topk_ctas = 0;
+    int device = -1;
     MmaMode mma_mode = MmaMode::auto_select;
+    weights::DenseFormat format{};
+    weights::DenseLayout layout{};
 };
 
 struct Workspace {
@@ -244,6 +251,24 @@ constexpr std::size_t reserve_bytes(int rows, int cols = 2304) noexcept {
     return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows);
 }
 
+struct Allocation {
+    int rows = 0;
+    std::size_t index_bytes = 0;
+    std::size_t workspace_bytes = 0;
+
+    constexpr std::size_t total_bytes() const noexcept { return index_bytes + workspace_bytes; }
+};
+
+constexpr Allocation allocation(const weights::Dense& head, int vocab_rows) noexcept {
+    if (vocab_rows <= 0 || !supports_layout(head)) return {};
+    const int rows = head.rows < vocab_rows ? head.rows : vocab_rows;
+    return {rows, index_bytes(rows, head.cols).total_bytes, workspace_bytes(k_max_rows, rows)};
+}
+
+constexpr std::size_t reserve_bytes(const weights::Dense& head, int vocab_rows) noexcept {
+    return allocation(head, vocab_rows).total_bytes();
+}
+
 inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = 2304, int sms = 0,
                         MmaMode mma_mode = MmaMode::auto_select) noexcept {
     const IndexBytes b = index_bytes(rows, cols);
@@ -280,14 +305,15 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = 2304
     return idx;
 }
 
-void build(const weights::Dense& w, const Index& idx, Stream stream);
+void build(const weights::Dense& w, Index& idx, Stream stream);
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
             const Workspace& ws, Stream stream, Stats* stats_dev = nullptr, float softcap = 30.0f,
-            float* max_prob_out = nullptr);
+            float* max_prob_out = nullptr, int vocab_limit = 0);
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
           int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,
-          Stats* stats_dev = nullptr, bool round_bf16_out = true);
+          Stats* stats_dev = nullptr, bool round_bf16_out = true,
+          const int32_t* active_k_dev = nullptr);
 
 }  // namespace seppia::kernels::head::pruned

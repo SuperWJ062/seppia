@@ -389,6 +389,31 @@ def test_model_fastpath_contract_rules() -> None:
             + "\n",
         )
 
+        write_case(
+            root,
+            "src/models/common/stage.h",
+            "template <class W> void upload_host_embedding(W& w) {\n"
+            "  auto pin = cuda::try_pin(n); w.embed_pinned = std::move(*pin);\n"
+            "  auto late = cuda::try_map(n);\n"
+            "}\n"
+            "void unguarded(Weights& w) {\n"
+            "  auto pin = cuda::try_pin(n); w.embed_on_host = true;\n"
+            "}\n"
+            "void guarded(Weights& w) {\n"
+            "  if (auto map = cuda::try_map(n)) return;\n"
+            "  auto pin = cuda::try_pin(n); w.embed_on_host = true;\n"
+            "}\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/load_shared.cpp",
+            "void load_shared(Weights& w) {\n"
+            "  if (on_host) model::upload_host_embedding(w); else w.embed_on_host = false;\n"
+            "  auto ple = cuda::try_pin(bytes);\n"
+            "}\n"
+            "void load_experts() { auto pin = cuda::try_pin(n); }\n",
+        )
+
         # 2 & 3. hot-stack-h2d and hot-device-buffer-alloc (bad hot functions vs good setup/pinned/noted paths)
         write_case(
             root,
@@ -512,7 +537,11 @@ def test_model_fastpath_contract_rules() -> None:
         for f in findings:
             by_rule.setdefault(f.rule, []).append((f.file, f.line))
 
-        assert by_rule.get("host-embed-skip-trymap") == [("src/models/badfam/load.cpp", 3)], by_rule
+        assert by_rule.get("host-embed-skip-trymap") == [
+            ("src/models/badfam/load.cpp", 3),
+            ("src/models/common/stage.h", 2),
+            ("src/models/common/stage.h", 6),
+        ], by_rule
         assert by_rule.get("hot-device-buffer-alloc") == [("src/models/badfam/forward.cpp", 7)], by_rule
         assert by_rule.get("hot-stack-h2d") == [
             ("src/models/badfam/forward.cpp", 9),
@@ -986,6 +1015,104 @@ def test_wave_u_contract_rules() -> None:
         ], f"unchunked-s8tc-repack: {by_rule}"
 
 
+def test_wave_r3_graph_fallback_and_family_perf_gates() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_r3_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/models/badfam/badfam.cpp",
+            "\n".join(
+                [
+                    "void register_family() {",
+                    "  register_factory(ArchFamily::unknown, nullptr);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/badfam/forward.cpp",
+            "\n".join(
+                [
+                    "void step(cudaStream_t s) {",
+                    "  const auto replay = model::capture_or_replay(cache, key, s, emit);",
+                    "  if (replay.status == model::GraphReplay::fallback) emit();",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/goodfam.cpp",
+            "\n".join(
+                [
+                    "void init(const RuntimeConfig& cfg) {",
+                    "  init_perf_gates(cfg.facts, cfg.profile.precision.paths, true, false, true);",
+                    "}",
+                    "void register_family() {",
+                    "  register_factory(ArchFamily::unknown, nullptr);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/forward.cpp",
+            "\n".join(
+                [
+                    "void step(cudaStream_t s) {",
+                    "  const auto replay = model::capture_or_replay(cache, key, s, emit);",
+                    "  if (replay.status == model::GraphReplay::fallback) {",
+                    '    perf::state().note("decode_graph_fallback", "capture failed");',
+                    "    emit();",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[tuple[str, int]]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append((f.file, f.line))
+        assert by_rule.get("silent-graph-fallback") == [
+            ("src/models/badfam/forward.cpp", 3)
+        ], f"silent-graph-fallback: {by_rule}"
+        assert by_rule.get("missing-family-perf-gates") == [
+            ("src/models/badfam/badfam.cpp", 1)
+        ], f"missing-family-perf-gates: {by_rule}"
+
+
+def test_raw_mem_get_info_guardrail() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_meminfo_") as td:
+        root = Path(td)
+        for rel in (
+            "src/models/muse_glimmer/state.cpp",
+            "src/engine/live.cpp",
+            "src/tier/host_ram.cpp",
+            "include/seppia/memory_plan.h",
+        ):
+            p = write_case(
+                root,
+                rel,
+                "void f(std::size_t* a, std::size_t* b) {\n  cudaMemGetInfo(a, b);\n  cuMemGetInfo(a, b);\n}\n",
+            )
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-mem-get-info"]
+            assert [h.line for h in hits] == [2, 3], f"{rel}: expected raw-mem-get-info on [2, 3], got {hits}"
+
+        for rel in ("src/core/capacity.cpp", "src/core/cuda_check.h", "src/gpu/device.cpp"):
+            p = write_case(
+                root,
+                rel,
+                "void f(std::size_t* a, std::size_t* b) {\n  cudaMemGetInfo(a, b);\n  cuMemGetInfo(a, b);\n}\n",
+            )
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-mem-get-info"]
+            assert not hits, f"{rel}: allowed file must not hit raw-mem-get-info, got {hits}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -1017,9 +1144,11 @@ def main() -> int:
     test_dispatch_monotonicity_rules()
     test_silent_skip_test_loop_rules()
     test_wave_u_contract_rules()
+    test_wave_r3_graph_fallback_and_family_perf_gates()
+    test_raw_mem_get_info_guardrail()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (19/19)")
+    print("PASS test_perf_lint (21/21)")
     return 0
 
 

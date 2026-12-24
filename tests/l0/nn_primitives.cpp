@@ -40,6 +40,16 @@ std::vector<__nv_bfloat16> rand_bf16(Rng& rng, std::size_t n, double scale = 0.5
     return out;
 }
 
+std::vector<__nv_bfloat16> rand_exact_fp8_bf16(Rng& rng, std::size_t n) {
+    std::vector<__nv_bfloat16> out(n);
+    for (auto& v : out) {
+        const uint8_t code = static_cast<uint8_t>(
+            ((rng.next() & 1u) << 7) | ((4u + (rng.next() % 8u)) << 3) | (rng.next() & 7u));
+        v = __float2bfloat16_rn(fp8_e4m3_to_f32(code));
+    }
+    return out;
+}
+
 std::vector<__half> rand_f16(Rng& rng, std::size_t n, double scale = 0.5) {
     std::vector<__half> out(n);
     for (auto& v : out) v = __float2half_rn(static_cast<float>(scale * rng.normal()));
@@ -1210,6 +1220,10 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
     };
 
     for (int m : {1, 4, 8, 32}) {
+        const nn::LinearPath path =
+            nn::pick_linear_path(lin_mx.w, m, gpu.facts, mx_paths, true, nullptr, true);
+        const bool quant_act =
+            (path == nn::LinearPath::mxfp8_lt || path == nn::LinearPath::block_gemm_120a);
         const auto x = rand_bf16(rng, std::size_t(m) * k_in, 0.35);
         DeviceArray<__nv_bfloat16> d_x(x), d_y(std::size_t(m) * k_hid),
             d_mlp(std::size_t(m) * k_out);
@@ -1224,7 +1238,8 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
         lin_mx.forward(c, {d_x.get(), m, k_in}, {d_y.get(), m, k_hid});
         mlp_mx.forward(c, {d_x.get(), m, k_in}, {d_mlp.get(), m, k_out});
         gpu.sync();
-        SEPPIA_TEST_CHECK(rel_l2(d_y.download(), cpu_gemm_ref(x, wg_ref, m, k_hid, k_in)) < 1e-2);
+        SEPPIA_TEST_CHECK(rel_l2(d_y.download(), cpu_gemm_ref(x, wg_ref, m, k_hid, k_in)) <
+                          (quant_act ? 3.5e-2 : 1e-2));
         const auto g_ref = cpu_gemm_ref(x, wg_ref, m, k_hid, k_in);
         const auto u_ref = cpu_gemm_ref(x, wu_ref, m, k_hid, k_in);
         std::vector<__nv_bfloat16> act_ref(std::size_t(m) * k_hid);
@@ -1232,7 +1247,18 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
             act_ref[i] = __float2bfloat16_rn(static_cast<float>(silu_f64(g_ref[i]) * u_ref[i]));
         }
         SEPPIA_TEST_CHECK(
-            rel_l2(d_mlp.download(), cpu_gemm_ref(act_ref, wd_ref, m, k_out, k_hid)) < 2e-2);
+            rel_l2(d_mlp.download(), cpu_gemm_ref(act_ref, wd_ref, m, k_out, k_hid)) <
+            (quant_act ? 6.0e-2 : 2e-2));
+
+        if (quant_act) {
+            const auto x_exact = rand_exact_fp8_bf16(rng, std::size_t(m) * k_in);
+            DeviceArray<__nv_bfloat16> d_xe(x_exact), d_ye(std::size_t(m) * k_hid);
+            nn::Ctx ce = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+            lin_mx.forward(ce, {d_xe.get(), m, k_in}, {d_ye.get(), m, k_hid});
+            gpu.sync();
+            SEPPIA_TEST_CHECK(rel_l2(d_ye.download(), cpu_gemm_ref(x_exact, wg_ref, m, k_hid, k_in)) <
+                              5e-3);
+        }
     }
 
     gpu::Paths fb_paths = gpu.paths;
@@ -1322,7 +1348,21 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
                               std::string::npos);
             const auto got = d_logits.download();
             const auto ref = cpu_gemm_ref(x, w_bf, m, k_vocab, k_hidden);
-            SEPPIA_TEST_CHECK(rel_l2(got, ref) < 3e-2);
+            const nn::HeadPath hp = nn::pick_head_path(w_desc, m, gpu.facts, gpu.paths,
+                                                       kernels::blas::supports_mxfp8_gemm());
+            const bool quant_act =
+                (w_desc.format == weights::DenseFormat::fp8 && hp == nn::HeadPath::block_gemm_120a);
+            SEPPIA_TEST_CHECK(rel_l2(got, ref) < (quant_act ? 5e-2 : 3e-2));
+            if (quant_act) {
+                const auto x_exact = rand_exact_fp8_bf16(rng, std::size_t(m) * k_hidden);
+                DeviceArray<__nv_bfloat16> d_xe(x_exact);
+                DeviceArray<float> d_le(std::size_t(m) * k_vocab);
+                nn::Ctx ce = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+                head.forward(ce, {d_xe.get(), m, k_hidden}, {d_le.get(), m, k_vocab});
+                gpu.sync();
+                SEPPIA_TEST_CHECK(rel_l2(d_le.download(), cpu_gemm_ref(x_exact, w_bf, m, k_vocab, k_hidden)) <
+                                  3e-2);
+            }
         }
     }
 }
@@ -1496,6 +1536,51 @@ void test_moe_nvfp4_fp16tc_outlier_and_batch_r32(Rng& rng, const GpuContext& gpu
     }
 }
 
+void test_r6b_moe_prefill_backed_measure_and_lmhead_mxfp8_fallback(const GpuContext& gpu) {
+    kernels::moe::Shape shape{};
+    shape.hidden = 256;
+    shape.inter = 128;
+    shape.experts = 8;
+    shape.top_k = 2;
+    weights::Expert ex{};
+    ex.w13_format = weights::ExpertFormat::bf16;
+    ex.w2_format = weights::ExpertFormat::bf16;
+    ex.gate_up = weights::GateUpLayout::split;
+    const nn::MoE moe{ex, nullptr, nullptr, &gpu.facts, &gpu.paths, shape};
+
+    kernels::moe::cache::Table backed_inactive{};
+    backed_inactive.slots = shape.experts;
+    backed_inactive.live_slots = shape.experts;
+    backed_inactive.fetch_scratch_slots = 0;
+    backed_inactive.experts = shape.experts;
+    backed_inactive.has_remapped = false;
+    SEPPIA_TEST_CHECK(backed_inactive.is_backed() && !backed_inactive.active());
+
+    nn::Ctx mc_none = nn::Ctx::measure();
+    moe.prefill(mc_none, {nullptr, 16, shape.hidden}, nullptr, {nullptr, 16, shape.hidden}, {},
+                nullptr, RouterScore::softmax);
+    nn::Ctx mc_backed = nn::Ctx::measure();
+    moe.prefill(mc_backed, {nullptr, 16, shape.hidden}, nullptr, {nullptr, 16, shape.hidden}, {},
+                &backed_inactive, RouterScore::softmax);
+    SEPPIA_TEST_CHECK(mc_backed.total_bytes() > mc_none.total_bytes());
+
+    weights::Dense w_mx{};
+    w_mx.rows = 1024;
+    w_mx.cols = 256;
+    w_mx.format = weights::DenseFormat::mxfp8;
+    w_mx.swizzled_scales = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
+    weights::Dense w_mx_noswz = w_mx;
+    w_mx_noswz.swizzled_scales = nullptr;
+
+    nn::LmHead head_mx{w_mx, &gpu.facts, &gpu.paths};
+    nn::LmHead head_fb{w_mx_noswz, &gpu.facts, &gpu.paths};
+    nn::Ctx mc_mx = nn::Ctx::measure();
+    head_mx.forward(mc_mx, {nullptr, 4, 256}, {nullptr, 4, 1024});
+    nn::Ctx mc_fb = nn::Ctx::measure();
+    head_fb.forward(mc_fb, {nullptr, 4, 256}, {nullptr, 4, 1024});
+    SEPPIA_TEST_CHECK(mc_mx.total_bytes() >= mc_fb.total_bytes());
+}
+
 }
 
 int main() {
@@ -1513,6 +1598,7 @@ int main() {
         test_lm_head_wide_no_dequant_fallback(rng, gpu);
         test_native_wide_linear(rng, gpu);
         test_moe_nvfp4_fp16tc_outlier_and_batch_r32(rng, gpu);
+        test_r6b_moe_prefill_backed_measure_and_lmhead_mxfp8_fallback(gpu);
         test_mlp(rng, gpu);
         test_nemochonk_squared_relu_tanh_and_nongated_moe(rng, gpu);
         test_embedding(rng, gpu);

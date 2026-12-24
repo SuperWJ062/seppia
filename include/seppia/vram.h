@@ -1,26 +1,30 @@
 #pragma once
 
+#include "seppia/memory_cost.h"
 #include "seppia/types.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <span>
 
 namespace seppia::vram {
 
-inline constexpr std::size_t k_ctx_overhead_bytes = std::size_t{450} << 20;
 inline constexpr std::size_t k_min_safety_bytes = std::size_t{128} << 20;
 inline constexpr std::size_t k_max_safety_bytes = std::size_t{512} << 20;
 
-constexpr std::size_t sat_add(std::size_t a, std::size_t b) noexcept {
-    return a > std::numeric_limits<std::size_t>::max() - b
-               ? std::numeric_limits<std::size_t>::max()
-               : a + b;
+constexpr std::optional<std::size_t> align_pin_bytes(std::size_t bytes,
+                                                     std::size_t page_bytes) noexcept {
+    if (bytes == 0 || page_bytes == 0) return std::nullopt;
+    const auto remainder = bytes % page_bytes;
+    const auto padding = remainder == 0 ? 0 : page_bytes - remainder;
+    if (padding > k_size_max - bytes) return std::nullopt;
+    return bytes + padding;
 }
 
-constexpr std::size_t sat_sub(std::size_t a, std::size_t b) noexcept {
-    return a > b ? a - b : std::size_t{0};
+constexpr std::size_t pin_charge(std::size_t bytes, std::size_t page_bytes) noexcept {
+    return bytes == 0 ? 0 : align_pin_bytes(bytes, page_bytes).value_or(k_size_max);
 }
 
 constexpr std::size_t mul_div_floor(std::size_t val, std::size_t num, std::size_t den) noexcept {
@@ -73,32 +77,22 @@ constexpr std::size_t budget_from_raw(std::size_t raw_bytes) noexcept {
     return sat_sub(raw_bytes, safety_bytes(raw_bytes));
 }
 
-constexpr std::size_t budget_floor_bytes(std::size_t initial_free_bytes,
-                                         std::size_t budget_bytes) noexcept {
-    if (budget_bytes == 0) return 0;
-    return sat_sub(initial_free_bytes, sat_sub(budget_bytes, k_ctx_overhead_bytes));
-}
-
-constexpr std::size_t effective_floor_bytes(std::size_t os_floor_bytes,
-                                            std::size_t initial_free_bytes,
-                                            std::size_t budget_bytes) noexcept {
-    return std::max(os_floor_bytes, budget_floor_bytes(initial_free_bytes, budget_bytes));
-}
-
-constexpr std::size_t usable_with_floor(std::size_t hw_bytes, std::size_t os_floor,
-                                        std::size_t cap_bytes,
-                                        std::size_t fixed_bytes = 0) noexcept {
-    const std::size_t hw_limit = sat_sub(hw_bytes, os_floor);
-    const std::size_t cap_limit =
-        cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : hw_limit;
-    return sat_sub(std::min(hw_limit, cap_limit), fixed_bytes);
-}
-
 constexpr std::size_t usable_above_floor(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
                                          bool has_nvml_free, std::size_t floor_bytes) noexcept {
     const std::size_t free_bytes =
         has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
-    return sat_sub(free_bytes, floor_bytes > 0 ? floor_bytes : safety_bytes(free_bytes));
+    return sat_sub(free_bytes, floor_bytes);
+}
+
+constexpr std::size_t usable_above_floor_uma(std::size_t cuda_free_bytes,
+                                             std::size_t nvml_free_bytes, bool has_nvml_free,
+                                             std::size_t host_effective_avail_bytes,
+                                             bool is_unified_memory,
+                                             std::size_t floor_bytes) noexcept {
+    std::size_t free_bytes =
+        has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
+    if (is_unified_memory) free_bytes = std::min(free_bytes, host_effective_avail_bytes);
+    return sat_sub(free_bytes, floor_bytes);
 }
 
 constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
@@ -107,8 +101,8 @@ constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t 
                                        std::size_t fixed_bytes = 0) noexcept {
     const std::size_t free_bytes =
         has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
-    const std::size_t hw_bytes = sat_add(free_bytes, owned_bytes);
-    return usable_with_floor(hw_bytes, safety_bytes(hw_bytes), cap_bytes, fixed_bytes);
+    return usable_with_floor(free_bytes, safety_bytes(free_bytes), cap_bytes, fixed_bytes,
+                             owned_bytes);
 }
 
 inline constexpr int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
@@ -126,23 +120,36 @@ inline constexpr int fit_resident(std::size_t avail_bytes, std::span<const std::
     return resident;
 }
 
+constexpr std::size_t host_pin_headroom_bytes(std::size_t total_ram_bytes,
+                                              std::size_t pin_headroom_bytes,
+                                              bool is_windows) noexcept {
+    if (is_windows) {
+        constexpr std::size_t k_win_min_headroom_bytes = std::size_t{2} << 30;
+        constexpr std::size_t k_win_max_headroom_bytes = std::size_t{8} << 30;
+        return std::max(pin_headroom_bytes,
+                        std::clamp(total_ram_bytes / 4, k_win_min_headroom_bytes,
+                                   k_win_max_headroom_bytes));
+    }
+    constexpr std::size_t k_linux_min_headroom_bytes = std::size_t{1} << 30;
+    constexpr std::size_t k_linux_max_headroom_bytes = std::size_t{4352} << 20;
+    return std::max(pin_headroom_bytes,
+                    std::clamp(total_ram_bytes / 8, k_linux_min_headroom_bytes,
+                               k_linux_max_headroom_bytes));
+}
+
 constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinned_bytes,
                                         std::size_t pin_limit_bytes, std::size_t pin_headroom_bytes,
                                         bool has_pin_limit_override, bool is_windows,
                                         bool is_unified_memory) noexcept {
     if (is_unified_memory) return 0;
     const std::size_t pin_rem_bytes = sat_sub(pin_limit_bytes, pinned_bytes);
+    const std::size_t avail_headroom_bytes =
+        host_pin_headroom_bytes(mem.total_bytes, pin_headroom_bytes, is_windows);
     if (is_windows) {
-        constexpr std::size_t k_win_min_headroom_bytes = std::size_t{2} << 30;
-        constexpr std::size_t k_win_max_headroom_bytes = std::size_t{8} << 30;
         constexpr std::size_t k_win_commit_cap_bytes = std::size_t{4352} << 20;
         constexpr std::size_t k_win_48_gib = std::size_t{48} << 30;
         constexpr std::size_t k_win_16_gib = std::size_t{16} << 30;
 
-        const std::size_t avail_headroom_bytes =
-            std::max(pin_headroom_bytes,
-                     std::clamp(mem.total_bytes / 4, k_win_min_headroom_bytes,
-                                k_win_max_headroom_bytes));
         const std::size_t commit_headroom_bytes =
             std::min(k_win_commit_cap_bytes, mem.total_bytes / 4);
         const std::size_t avail_cap_bytes =
@@ -156,13 +163,7 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
                        : sat_sub(mem.total_bytes / 2, pinned_bytes));
         return std::min({avail_cap_bytes, ratio_cap_bytes, pin_rem_bytes});
     }
-    constexpr std::size_t k_linux_min_headroom_bytes = std::size_t{1} << 30;
-    constexpr std::size_t k_linux_max_headroom_bytes = std::size_t{4352} << 20;
-    const std::size_t ram_headroom_bytes =
-        std::max(pin_headroom_bytes,
-                 std::clamp(mem.total_bytes / 8, k_linux_min_headroom_bytes,
-                            k_linux_max_headroom_bytes));
-    return std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), ram_headroom_bytes));
+    return std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), avail_headroom_bytes));
 }
 
 constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
@@ -177,10 +178,5 @@ constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
     const std::size_t capped = std::min(avail_pin_bytes, std::max(two_snap, quarter_cap));
     return page_bytes > 0 ? (capped / page_bytes) * page_bytes : capped;
 }
-
-std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap_bytes,
-                         std::size_t fixed_bytes = 0);
-
-std::size_t usable_bytes_above_floor(int device_id, std::size_t floor_bytes);
 
 }  // namespace seppia::vram
